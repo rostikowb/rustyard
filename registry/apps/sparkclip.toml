@@ -8,7 +8,7 @@ keywords = ["clipboard", "clipboard-history", "win-v", "snippets", "ocr", "emoji
 alternatives_to = [
   { name = "windows-clipboard", notes = "Replaces Win+V with ~4-6 MB idle RAM, offline OCR, and search. Windows Clipboard sync across Microsoft accounts is not included." },
   "ditto",
-  { name = "copyq", relation = "partial", notes = "Faster native Windows 11 UI with much lower RAM; CopyQ offers cross-platform support and custom scripting." },
+  { name = "copyq", relation = "partial", notes = "Faster native Windows 11 UI with much lower RAM; CopyQ offers cross-platform support and custom scripting.", compared_on = "windows", checked = "2026-12-19" },
 ]
 
 [install.windows]
