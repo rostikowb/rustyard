@@ -12,6 +12,6 @@ alternatives_to = [
 ]
 
 [install.windows]
-type = "exe"
-asset_pattern = "SparkClip-Setup-v*.exe"
+type = "msi"
+asset_pattern = "SparkClip-v*-x64.msi"
 arches = ["x86_64"]
