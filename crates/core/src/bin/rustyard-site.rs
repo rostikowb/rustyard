@@ -15,7 +15,7 @@ use rustyard_core::manifest::{Kind, Relation, Source};
 use rustyard_core::pkgmgr::Manager;
 use rustyard_core::platform::{Arch, Os, Platform};
 use rustyard_core::receipts::Verification;
-use rustyard_core::registry::{App, FEATURED, Incumbent, Index};
+use rustyard_core::registry::{App, FEATURED, Incumbent, Index, rust_step};
 use rustyard_core::{self_update, version};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -30,6 +30,7 @@ const SITE: &str = "https://rustyard.store";
 /// The Cloudflare Worker with the search API and the remote MCP server (`worker/`).
 const API: &str = "https://api.rustyard.store";
 const REPO: &str = "https://github.com/rustyardorg/rustyard";
+const GLAMA_CONNECTOR: &str = "https://glama.ai/mcp/connectors/io.github.rustyardorg/rustyard";
 /// Every page sends no referrer. Links to Rustyard's repository send the
 /// origin alone, never the page, so GitHub's traffic page can count the site.
 const TO_REPO: &str = r#"referrerpolicy="origin""#;
@@ -50,7 +51,7 @@ struct InstallMethod {
 
 /// How to install Rustyard itself, as llms.txt states it. A test holds the
 /// README's install table to the same `ready` values, so flip one in both.
-const INSTALL: [InstallMethod; 10] = [
+const INSTALL: [InstallMethod; 11] = [
     InstallMethod {
         os: Some(Os::Macos),
         system: "macOS 11 or later",
@@ -75,7 +76,14 @@ const INSTALL: [InstallMethod; 10] = [
     InstallMethod {
         os: Some(Os::Windows),
         system: "Windows 10 and 11",
-        how: "the zip from https://rustyard.store/get/",
+        how: "the setup from https://rustyard.store/get/, or `irm https://rustyard.store/install.ps1 | iex` in PowerShell",
+        ready: true,
+        waiting_for: "",
+    },
+    InstallMethod {
+        os: Some(Os::Windows),
+        system: "Windows 10 and 11",
+        how: "through Scoop, `scoop bucket add rustyard https://github.com/rustyardorg/scoop-bucket`, then `scoop install rustyard/rustyard`",
         ready: true,
         waiting_for: "",
     },
@@ -116,7 +124,7 @@ const INSTALL: [InstallMethod; 10] = [
     },
     InstallMethod {
         os: None,
-        system: "From source (Rust 1.88+)",
+        system: "From source (Rust 1.89+)",
         how: "`cargo install --git https://github.com/rustyardorg/rustyard --locked rustyard`",
         ready: true,
         waiting_for: "",
@@ -186,6 +194,8 @@ fn main() -> ExitCode {
 /// `web` is the folder `cargo xtask site-web` wrote the site's browser code
 /// to (crates/site-web). Without it the pages run no script.
 fn build(index: &Path, out: &Path, web: Option<&Path>) -> rustyard_core::Result<usize> {
+    // Before anything is written: no website with a logo that may not be on it.
+    let logos = program_logos().as_ref().map_err(Clone::clone)?;
     let raw = std::fs::read(index)?;
     let mut index = Index::parse(&raw)?;
     for (path, bytes) in api_files(&index, &raw)? {
@@ -195,7 +205,8 @@ fn build(index: &Path, out: &Path, web: Option<&Path>) -> rustyard_core::Result<
     }
     // After the API files, which keep the registry's own logo addresses.
     local_icons(&mut index, out);
-    let mut pages = pages(&index);
+    let faces = local_faces(out);
+    let mut pages = pages(&index, &faces);
     let mut not_found = not_found();
     let scripts = match web {
         Some(dir) => Some([script(dir, out, "site")?, script(dir, out, "home")?]),
@@ -220,7 +231,7 @@ fn build(index: &Path, out: &Path, web: Option<&Path>) -> rustyard_core::Result<
     map.push_str("</urlset>\n");
     let summary = llms(&index);
     let apps_badge = apps_badge(&index);
-    let files: [(&str, &[u8]); 9] = [
+    let files: [(&str, &[u8]); 11] = [
         ("llms.txt", summary.as_bytes()),
         ("sitemap.xml", map.as_bytes()),
         ("404.html", not_found.as_bytes()),
@@ -230,16 +241,22 @@ fn build(index: &Path, out: &Path, web: Option<&Path>) -> rustyard_core::Result<
         ),
         ("style.css", stylesheet().as_bytes()),
         (APPS_BADGE, apps_badge.as_bytes()),
+        GOOGLE_VERIFICATION,
         ("logo.png", include_bytes!("../../../rustyard/assets/logo-256.png")),
         ("favicon.png", include_bytes!("../../../rustyard/assets/logo-64.png")),
         ("fonts/OFL.txt", include_bytes!("../../../../site/fonts/OFL.txt")),
+        (LOGO_NOTICES.0, LOGO_NOTICES.1.as_bytes()),
     ];
-    for (name, bytes) in files.into_iter().chain(FILES) {
+    let logos = logos.values().map(|l| (l.file.as_str(), l.png.as_slice()));
+    for (name, bytes) in files.into_iter().chain(FILES).chain(logos) {
         let file = out.join(name);
         std::fs::create_dir_all(file.parent().expect("site files are in a folder"))?;
         std::fs::write(file, bytes)?;
     }
-    for (name, svg) in star_chart_files(&own_star_times(), unix_now()) {
+    for (name, svg) in star_chart_files(&own_star_times(), unix_now())
+        .into_iter()
+        .chain(contributor_files(&faces.thanks))
+    {
         std::fs::write(out.join(name), svg)?;
     }
     Ok(pages.len())
@@ -253,6 +270,12 @@ const LISTED_BADGE: &[u8] = include_bytes!("../../../../site/badge.svg");
 /// The app count as a [shields.io endpoint](https://shields.io/badges/endpoint-badge),
 /// so Rustyard's own README shows the live number.
 const APPS_BADGE: &str = "badge/apps.json";
+/// Proves to Google Search Console that the site is ours. Removing it ends
+/// the verification.
+const GOOGLE_VERIFICATION: (&str, &[u8]) = (
+    "google639c88a330f36e38.html",
+    b"google-site-verification: google639c88a330f36e38.html",
+);
 /// A pixel moon, shown in the light theme, and a pixel sun, shown in the dark.
 const THEME_ICONS: &str = r#"<svg class="moon" viewBox="0 0 12 12" aria-hidden="true" shape-rendering="crispEdges"><path d="M4 0h4v1h-4zM2 1h3v1h-3zM1 2h3v1h-3zM1 3h2v1h-2zM0 4h3v1h-3zM0 5h3v1h-3zM0 6h3v1h-3zM0 7h3v1h-3zM1 8h3v1h-3zM10 8h1v1h-1zM1 9h4v1h-4zM8 9h3v1h-3zM2 10h8v1h-8zM4 11h4v1h-4z"/></svg><svg class="sun" viewBox="0 0 12 12" aria-hidden="true" shape-rendering="crispEdges"><path d="M5 0h2v1h-2zM1 1h1v1h-1zM5 1h2v1h-2zM10 1h1v1h-1zM2 2h1v1h-1zM9 2h1v1h-1zM4 3h4v1h-4zM3 4h6v1h-6zM0 5h2v1h-2zM3 5h6v1h-6zM10 5h2v1h-2zM0 6h2v1h-2zM3 6h6v1h-6zM10 6h2v1h-2zM3 7h6v1h-6zM4 8h4v1h-4zM2 9h1v1h-1zM9 9h1v1h-1zM1 10h1v1h-1zM5 10h2v1h-2zM10 10h1v1h-1zM5 11h2v1h-2z"/></svg>"#;
 /// `irm https://rustyard.store/install.ps1 | iex` installs Rustyard on Windows.
@@ -263,7 +286,16 @@ const INSTALL_SH: &[u8] = include_bytes!("../../../../site/install.sh");
 
 /// Fonts and pictures the pages and the stylesheet load, each served at a
 /// versioned address (see [`asset`]).
-const FILES: [(&str, &[u8]); 16] = [
+macro_rules! PIXEL_ICON {
+    ($name:literal) => {
+        (
+            concat!("art/icon-", $name, ".svg"),
+            include_bytes!(concat!("../../../../docs/readme/icon-", $name, ".svg")),
+        )
+    };
+}
+
+const FILES: [(&str, &[u8]); 31] = [
     ("install.ps1", INSTALL_PS1),
     ("install.sh", INSTALL_SH),
     (BADGE, LISTED_BADGE),
@@ -299,8 +331,26 @@ const FILES: [(&str, &[u8]); 16] = [
         include_bytes!("../../../../site/art/dissolve-orange.svg"),
     ),
     ("art/rust-r.svg", include_bytes!("../../../../site/art/rust-r.svg")),
+    ("art/crown.svg", include_bytes!("../../../../site/art/crown.svg")),
+    (
+        "art/dissolve-mask.svg",
+        include_bytes!("../../../../site/art/dissolve-mask.svg"),
+    ),
     ("art/hero.gif", include_bytes!("../../../../docs/assets/hero.gif")),
     ("art/hero.png", include_bytes!("../../../../docs/assets/hero.png")),
+    PIXEL_ICON!("agents"),
+    PIXEL_ICON!("bubble"),
+    PIXEL_ICON!("compare"),
+    PIXEL_ICON!("distro"),
+    PIXEL_ICON!("list"),
+    PIXEL_ICON!("native"),
+    PIXEL_ICON!("oxidize"),
+    PIXEL_ICON!("plus"),
+    PIXEL_ICON!("private"),
+    PIXEL_ICON!("puzzle"),
+    PIXEL_ICON!("search"),
+    PIXEL_ICON!("tools"),
+    PIXEL_ICON!("verified"),
 ];
 
 /// site/style.css with each `"/<file>"` of [`FILES`] it names replaced by
@@ -448,9 +498,9 @@ const ICON_SIZE: u32 = 88;
 const ICON_MAX_DOWNLOAD: u64 = 4 * 1024 * 1024;
 const ICON_MAX_SIDE: u32 = 4096;
 
-/// Shrink a downloaded logo to at most `ICON_SIZE` square (the page shows it
+/// Shrink a downloaded picture to at most `side` square (the page shows it
 /// whole, `object-fit: contain`) and encode it as a PNG.
-fn shrink_icon(bytes: &[u8]) -> Option<Vec<u8>> {
+fn shrink_icon(bytes: &[u8], side: u32) -> Option<Vec<u8>> {
     use image::{ImageFormat, ImageReader, Limits, codecs::png, imageops::FilterType};
     let mut reader = ImageReader::new(Cursor::new(bytes)).with_guessed_format().ok()?;
     if !matches!(reader.format(), Some(ImageFormat::Png | ImageFormat::Jpeg)) {
@@ -462,8 +512,8 @@ fn shrink_icon(bytes: &[u8]) -> Option<Vec<u8>> {
     limits.max_alloc = Some(128 * 1024 * 1024);
     reader.limits(limits);
     let mut img = reader.decode().ok()?;
-    if img.width() > ICON_SIZE || img.height() > ICON_SIZE {
-        img = img.resize(ICON_SIZE, ICON_SIZE, FilterType::Lanczos3);
+    if img.width() > side || img.height() > side {
+        img = img.resize(side, side, FilterType::Lanczos3);
     }
     // Most logos are opaque, often with an alpha channel all the same:
     // dropping it saves a quarter of the pixels.
@@ -491,37 +541,220 @@ fn local_icons(index: &mut Index, out: &Path) {
         .filter(|u| u.starts_with("https://"))
         .collect();
     let urls: Vec<String> = urls.into_iter().collect();
-    let dir = out.join("icons");
-    let mut icons = BTreeMap::new();
-    if !urls.is_empty() && std::fs::create_dir_all(&dir).is_ok() {
-        for chunk in urls.chunks(8) {
-            std::thread::scope(|s| {
-                let jobs: Vec<_> = chunk
-                    .iter()
-                    .map(|url| {
-                        let dir = &dir;
-                        s.spawn(move || {
-                            let bytes = rustyard_core::net::get_bytes(url, ICON_MAX_DOWNLOAD)
-                                .map_err(|e| eprintln!("icon {url}: {e}"))
-                                .ok()?;
-                            let Some(png) = shrink_icon(&bytes) else {
-                                eprintln!("icon {url}: not a PNG or JPEG image this can read");
-                                return None;
-                            };
-                            let name = format!("{}.png", rustyard_core::net::hex(&Sha256::digest(&png)[..8]));
-                            std::fs::write(dir.join(&name), &png).ok()?;
-                            Some((url.clone(), format!("/icons/{name}")))
-                        })
-                    })
-                    .collect();
-                icons.extend(jobs.into_iter().filter_map(|j| j.join().ok().flatten()));
-            });
-        }
-    }
+    let icons = local_pictures(&urls, out, "icons");
     println!("fetched {} of {} logos", icons.len(), urls.len());
     for app in &mut index.apps {
-        app.meta.icon = app.meta.icon.as_ref().and_then(|u| icons.get(u)).cloned();
+        app.meta.icon = app
+            .meta
+            .icon
+            .as_ref()
+            .and_then(|u| icons.get(u))
+            .map(|p| p.path.clone());
     }
+}
+
+/// Where each logo in [`PROGRAM_LOGOS`] is from and who licensed it.
+const LOGO_RECORDS: &str = include_str!("../../../../site/programs/logos.toml");
+
+/// The licence texts that must go with the logos, as (address, text).
+const LOGO_NOTICES: (&str, &str) = (
+    "icons/programs/NOTICES.txt",
+    include_str!("../../../../site/programs/NOTICES.txt"),
+);
+
+/// Logos of programs on /alternatives/, by the program's id, as their owners
+/// published them.
+const PROGRAM_LOGOS: [(&str, &[u8]); 12] = [
+    ("bash", include_bytes!("../../../../site/programs/bash.png")),
+    (
+        "conventional-changelog",
+        include_bytes!("../../../../site/programs/conventional-changelog.png"),
+    ),
+    ("curl", include_bytes!("../../../../site/programs/curl.png")),
+    ("flameshot", include_bytes!("../../../../site/programs/flameshot.png")),
+    ("git", include_bytes!("../../../../site/programs/git.png")),
+    ("jekyll", include_bytes!("../../../../site/programs/jekyll.png")),
+    ("jellyfin", include_bytes!("../../../../site/programs/jellyfin.png")),
+    ("jq", include_bytes!("../../../../site/programs/jq.png")),
+    ("prettier", include_bytes!("../../../../site/programs/prettier.png")),
+    ("tmux", include_bytes!("../../../../site/programs/tmux.png")),
+    ("windirstat", include_bytes!("../../../../site/programs/windirstat.png")),
+    ("zsh", include_bytes!("../../../../site/programs/zsh.png")),
+];
+
+/// The file logos.toml. Its entries are read one by one, so that an error can
+/// name the logo it is about.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LogoRecords {
+    #[serde(default)]
+    logo: Vec<toml::Table>,
+}
+
+/// An entry of logos.toml, which explains the fields.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LogoRecord {
+    id: String,
+    author: String,
+    license: String,
+    license_url: String,
+    source: String,
+    statement: String,
+}
+
+/// A program's logo, ready to show and to credit.
+struct ProgramLogo {
+    record: LogoRecord,
+    /// Where the site serves it: `icons/programs/git.png`.
+    file: String,
+    /// The logo made smaller (see [`shrink_icon`]).
+    png: Vec<u8>,
+}
+
+/// The logos by program id, or what is wrong with them. [`build`] stops on an
+/// error, so the pages can rely on the logos.
+fn program_logos() -> &'static rustyard_core::Result<BTreeMap<String, ProgramLogo>> {
+    static LOGOS: LazyLock<rustyard_core::Result<BTreeMap<String, ProgramLogo>>> =
+        LazyLock::new(|| read_logos(LOGO_RECORDS, &PROGRAM_LOGOS, LOGO_NOTICES.1));
+    &LOGOS
+}
+
+/// Pairs each logo in `files` with its entry in `records`. A logo is only
+/// shown with a complete one, because the licence decides whether it may be.
+fn read_logos(
+    records: &str,
+    files: &[(&str, &[u8])],
+    notices: &str,
+) -> rustyard_core::Result<BTreeMap<String, ProgramLogo>> {
+    let mut pngs = BTreeMap::new();
+    for (id, bytes) in files {
+        if pngs.insert(*id, *bytes).is_some() {
+            rustyard_core::bail!("program logo {id}: {id}.png is there twice");
+        }
+    }
+    let records: LogoRecords =
+        toml::from_str(records).map_err(|e| rustyard_core::Error::new(format!("site/programs/logos.toml: {e}")))?;
+    let mut logos = BTreeMap::new();
+    for (i, entry) in records.logo.into_iter().enumerate() {
+        let id = match entry.get("id").and_then(toml::Value::as_str) {
+            Some(id) if !id.trim().is_empty() => id.to_string(),
+            _ => rustyard_core::bail!("site/programs/logos.toml: entry {} has no id", i + 1),
+        };
+        let record: LogoRecord = entry
+            .try_into()
+            .map_err(|e| rustyard_core::Error::new(format!("program logo {id}: {}", e.message())))?;
+        if logos.contains_key(&id) {
+            rustyard_core::bail!("program logo {id}: two entries in logos.toml");
+        }
+        for (field, text) in [("author", &record.author), ("license", &record.license)] {
+            if text.trim().is_empty() {
+                rustyard_core::bail!("program logo {id}: {field} is empty");
+            }
+        }
+        for (field, url) in [
+            ("license_url", &record.license_url),
+            ("source", &record.source),
+            ("statement", &record.statement),
+        ] {
+            if url.strip_prefix("https://").is_none_or(|rest| rest.trim().is_empty()) {
+                rustyard_core::bail!("program logo {id}: {field} is not an https:// address");
+            }
+        }
+        if ["MIT", "ISC"].contains(&record.license.as_str()) && !has_notice(notices, &id) {
+            rustyard_core::bail!("program logo {id}: no license text under \"== {id}\" in NOTICES.txt");
+        }
+        let Some(bytes) = pngs.remove(id.as_str()) else {
+            rustyard_core::bail!("program logo {id}: an entry in logos.toml but no {id}.png");
+        };
+        let Some(png) = shrink_icon(bytes, ICON_SIZE) else {
+            rustyard_core::bail!("program logo {id}: {id}.png is not an image this can read");
+        };
+        let file = format!("icons/programs/{}.png", record.id);
+        logos.insert(id, ProgramLogo { record, file, png });
+    }
+    if let Some(id) = pngs.keys().next() {
+        rustyard_core::bail!("program logo {id}: {id}.png has no entry in logos.toml");
+    }
+    Ok(logos)
+}
+
+/// Whether there is text under the heading `== <id>`.
+fn has_notice(notices: &str, id: &str) -> bool {
+    let heading = format!("== {id}");
+    notices
+        .lines()
+        .skip_while(|line| *line != heading)
+        .skip(1)
+        .take_while(|line| !line.starts_with("== "))
+        .any(|line| !line.trim().is_empty())
+}
+
+/// One of the README's pixel-art icons. They are drawn on a grid of 3-pixel
+/// squares, so they stay sharp at 36 and 54 pixels.
+fn pixel(name: &str) -> String {
+    format!(
+        r#"<img class="px" src="{}" width="54" height="54" alt="">"#,
+        asset(&format!("art/icon-{name}.svg"))
+    )
+}
+
+/// Cards of an icon, a title and a line of HTML, as the README lays them out.
+fn features(items: &[(&str, &str, &str)]) -> String {
+    let cards: String = items
+        .iter()
+        .map(|(px, title, html)| format!("<li>{}<h3>{}</h3><p>{html}</p></li>\n", pixel(px), esc(title)))
+        .collect();
+    format!("<ul class=\"features\">\n{cards}</ul>\n")
+}
+
+/// A picture from elsewhere, shrunk and saved on the site.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Picture {
+    /// Where the site serves it, such as `/icons/0a1b2c3d4e5f6071.png`.
+    path: String,
+    png: Vec<u8>,
+}
+
+/// Fetch each picture, shrink it and write it under `out/<folder>/` with a
+/// name from its contents. The ones that cannot be fetched or read are left
+/// out of the map.
+fn local_pictures(urls: &[String], out: &Path, folder: &str) -> BTreeMap<String, Picture> {
+    let dir = out.join(folder);
+    let mut pictures = BTreeMap::new();
+    if urls.is_empty() || std::fs::create_dir_all(&dir).is_err() {
+        return pictures;
+    }
+    for chunk in urls.chunks(8) {
+        std::thread::scope(|s| {
+            let jobs: Vec<_> = chunk
+                .iter()
+                .map(|url| {
+                    let dir = &dir;
+                    s.spawn(move || {
+                        let bytes = rustyard_core::net::get_bytes(url, ICON_MAX_DOWNLOAD)
+                            .map_err(|e| eprintln!("picture {url}: {e}"))
+                            .ok()?;
+                        let Some(png) = shrink_icon(&bytes, ICON_SIZE) else {
+                            eprintln!("picture {url}: not a PNG or JPEG image this can read");
+                            return None;
+                        };
+                        let name = format!("{}.png", rustyard_core::net::hex(&Sha256::digest(&png)[..8]));
+                        std::fs::write(dir.join(&name), &png).ok()?;
+                        Some((
+                            url.clone(),
+                            Picture {
+                                path: format!("/{folder}/{name}"),
+                                png,
+                            },
+                        ))
+                    })
+                })
+                .collect();
+            pictures.extend(jobs.into_iter().filter_map(|j| j.join().ok().flatten()));
+        });
+    }
+    pictures
 }
 
 /// Text for HTML, including attribute values. Descriptions come from other
@@ -554,11 +787,15 @@ fn stars(n: u64) -> String {
 fn icon(name: &str) -> String {
     let paths = match name {
         "search" => r#"<circle cx="11" cy="11" r="6.5"/><path d="m16 16 4.5 4.5"/>"#,
+        "screen" => r#"<rect x="3" y="4.5" width="18" height="12" rx="2"/><path d="M8.5 20h7M12 16.5V20"/>"#,
         "star" => {
             r#"<path class="fill" d="M12 3.2l2.7 5.6 6.1.8-4.5 4.2 1.1 6.1L12 17l-5.4 2.9 1.1-6.1-4.5-4.2 6.1-.8z"/>"#
         }
         "arrow" => r#"<path d="M5 12h14M13 6l6 6-6 6"/>"#,
         "download" => r#"<path d="M12 4v11M7 10.5l5 5 5-5M5 19.5h14"/>"#,
+        "heart" => {
+            r#"<path class="fill" d="M12 20s-7.5-4.6-7.5-10.2A4.3 4.3 0 0 1 12 7.2a4.3 4.3 0 0 1 7.5 2.6C19.5 15.4 12 20 12 20z"/>"#
+        }
         _ => r#"<circle cx="12" cy="12" r="3"/>"#,
     };
     format!(r#"<svg class="i" viewBox="0 0 24 24" aria-hidden="true">{paths}</svg>"#)
@@ -614,6 +851,71 @@ fn category_name(c: &str) -> String {
         .next()
         .map(|f| f.to_uppercase().chain(chars).collect())
         .unwrap_or_default()
+}
+
+fn app_count(n: usize) -> String {
+    match n {
+        1 => "1 app".into(),
+        n => format!("{n} apps"),
+    }
+}
+
+/// The colour of a category's tile, the same as in the app.
+fn ink(category: &str) -> &'static str {
+    match category {
+        "productivity" | "data" => "rust",
+        "terminal" | "system" => "char",
+        _ => "orange",
+    }
+}
+
+/// The most starred desktop apps and the newest releases, as two short
+/// ranked lists like the app's Discover page.
+fn ranks(index: &Index) -> String {
+    let mut desktop: Vec<&App> = index
+        .apps
+        .iter()
+        .filter(|a| a.manifest.gui && !a.partial_rust())
+        .collect();
+    desktop.sort_by_key(|a| std::cmp::Reverse(a.meta.stars));
+    desktop.truncate(RANKED);
+    let mut recent: Vec<&App> = index.apps.iter().filter(|a| a.meta.released_at.is_some()).collect();
+    recent.sort_by(|a, b| b.meta.released_at.cmp(&a.meta.released_at));
+    recent.truncate(RANKED);
+    format!(
+        "<section class=\"ranks shelf wrap\" aria-label=\"Desktop apps and new releases\">\n{}{}</section>\n",
+        ranked("Desktop apps", &desktop, |a| {
+            a.manifest.category.as_deref().map(category_name).unwrap_or_default()
+        }),
+        ranked("New releases", &recent, |a| {
+            let version = a.meta.latest_version.as_deref().unwrap_or_default();
+            match a.meta.released_at.as_deref().and_then(short_date) {
+                Some(day) => format!("{version} · {day}"),
+                None => version.to_string(),
+            }
+        }),
+    )
+}
+
+const RANKED: usize = 5;
+
+fn ranked(title: &str, apps: &[&App], fact: impl Fn(&App) -> String) -> String {
+    let rows: String = apps
+        .iter()
+        .enumerate()
+        .map(|(i, app)| {
+            format!(
+                r#"<li><a href="/apps/{id}/"><span class="rank">{n}</span>{tile}<span class="what"><strong>{name}</strong><span>{fact}</span></span>{stars}</a></li>"#,
+                id = esc(app.id()),
+                n = i + 1,
+                tile = tile(app),
+                name = esc(&app.manifest.name),
+                fact = esc(&fact(app)),
+                stars = star_count(app.meta.stars),
+            )
+        })
+        .collect();
+    format!("<div class=\"ranked\"><h2>{}</h2><ol>{rows}</ol></div>\n", esc(title))
 }
 
 /// Categories by how many apps they hold, most first.
@@ -929,7 +1231,7 @@ fn agents_page(index: &Index) -> String {
         r#"<header class="page-head"><h1>Use Rustyard from AI agents</h1>
 <p class="intro">Claude, Codex, Cursor and other agents can search the {n} applications here, find what replaces a program, and install apps on your computer through Rustyard.</p></header>
 <div class="doc">
-<h2 id="mcp">On your computer: <code>rustyard mcp</code></h2>
+<h2 id="mcp">{px_native}On your computer: <code>rustyard mcp</code></h2>
 <p>An MCP server that comes with Rustyard. Agents can search, read details, list what Rustyard installed, scan for programs with a Rust alternative, and install, update or uninstall apps. Each change needs your approval. It refuses downloads it cannot verify, installers that need administrator rights and package managers other than Homebrew, and tells you the command to run yourself instead.</p>
 <pre><code>claude mcp add rustyard -- rustyard mcp</code></pre>
 <p>Codex, in <code>~/.codex/config.toml</code>:</p>
@@ -937,15 +1239,16 @@ fn agents_page(index: &Index) -> String {
 command = "rustyard"
 args = ["mcp"]</code></pre>
 <p>Other agents: run the command <code>rustyard mcp</code> as a stdio MCP server. <a href="/get/">Get Rustyard</a> first.</p>
-<h2>On the web: {api}/mcp</h2>
+<h2>{px_agents}On the web: {api}/mcp</h2>
 <p>A read-only MCP server for agents that cannot run programs, such as claude.ai and ChatGPT. It searches the registry and returns details and alternatives. It installs nothing.</p>
 <pre><code>claude mcp add --transport http rustyard-web {api}/mcp</code></pre>
-<h2 id="api">Search API</h2>
+<p>Glama lists it with its tools and a quality score, and lets you try it in the browser: <a href="{GLAMA_CONNECTOR}">Rustyard on Glama</a>.</p>
+<h2 id="api">{px_search}Search API</h2>
 <pre><code>GET {api}/v1/search?q=postman
 GET {api}/v1/alternatives/vscode
 GET {api}/v1/apps/ripgrep</code></pre>
 <p>Search ranks results the way Rustyard does: searching for a program you use finds what replaces it. <code>os</code> (<code>windows</code>, <code>macos</code>, <code>linux</code>), <code>category</code> and <code>limit</code> narrow the results. Queries are not logged.</p>
-<h2>Data files</h2>
+<h2>{px_list}Data files</h2>
 <p>The whole registry as JSON, rebuilt after every change. No key, no limit, any origin.</p>
 <ul>
 <li><a href="{SITE}/api/v1/apps.json">/api/v1/apps.json</a>: every application</li>
@@ -958,14 +1261,9 @@ GET {api}/v1/apps/ripgrep</code></pre>
 <p>Records carry <code>"schema": 1</code>. Within a schema version fields are only added, never renamed or removed. In a terminal, <code>rustyard search</code>, <code>info</code> and <code>list</code> print the same records with <code>--json</code>.</p>
 <h2 id="build">Build on Rustyard</h2>
 <p>The search API, the MCP servers and the data files are not only for agents. Some things they make possible:</p>
-<ul>
-<li>A browser extension that suggests a Rust alternative on the website of the program you are looking at.</li>
-<li>A page that compares the Rust apps for one job, kept current from <code>apps.json</code>.</li>
-<li>An agent that notices an old tool in a project, finds what replaces it and offers to install it with <code>rustyard mcp</code>.</li>
-<li>A Linux distribution or launcher that offers Rust software from the same catalog.</li>
-</ul>
-<p>Built something? <a {TO_REPO} href="{REPO}/issues/new">Tell us in an issue</a> and we will link to it.</p>
-<h2 id="badge">For app makers</h2>
+{ideas}
+<p>Built something? <a {TO_REPO} href="{REPO}/discussions/categories/show-and-tell">Share it in Show and tell</a> and we will link to it.</p>
+<h2 id="badge">{px_plus}For app makers</h2>
 <p>Every app's page here has a <strong>Listed on Rustyard</strong> badge to copy into its README, linking to that page:</p>
 <p><img src="{badge}" width="116" height="20" alt="Listed on Rustyard"></p>
 <pre><code>[![Listed on Rustyard]({SITE}/{BADGE})]({SITE}/apps/&lt;id&gt;/)</code></pre>
@@ -975,6 +1273,33 @@ GET {api}/v1/apps/ripgrep</code></pre>
         n = index.apps.len(),
         api = API,
         badge = asset(BADGE),
+        px_native = pixel("native"),
+        px_agents = pixel("agents"),
+        px_search = pixel("search"),
+        px_list = pixel("list"),
+        px_plus = pixel("plus"),
+        ideas = features(&[
+            (
+                "puzzle",
+                "A browser extension",
+                "that suggests a Rust alternative on the website of the program you are looking at."
+            ),
+            (
+                "compare",
+                "A comparison page",
+                "for the Rust apps that do one job, kept current from <code>apps.json</code>."
+            ),
+            (
+                "agents",
+                "An agent",
+                "that notices an old tool in a project, finds what replaces it and offers to install it with <code>rustyard mcp</code>."
+            ),
+            (
+                "distro",
+                "A Linux distribution or launcher",
+                "that offers Rust software from the same catalog."
+            ),
+        ]),
     );
     layout(
         "Rustyard MCP server and API: Rust apps for AI agents",
@@ -1042,14 +1367,76 @@ const ARTWORK: &str = r#"<section class="block doc"><h2>Artwork and fonts</h2>
 <p>The site is set in Geist and Geist Mono by Vercel, under the SIL Open Font License, which is served beside the fonts.</p></section>
 "#;
 
-fn about_page(index: &Index) -> String {
+fn why_page(index: &Index) -> String {
+    let mut body = format!(
+        r#"<header class="page-head"><h1>Why we built Rustyard</h1>
+<p class="intro">Three of us started Rustyard on 14 December 2026. This is why.</p></header>
+<div class="doc">
+<h2>{px_bubble}The question we kept asking</h2>
+<p>A lot of good software is written in Rust now: Zed, RustDesk, ripgrep, uv, Typst, Helix. You find it if you already know the name. We kept coming at it from the other end: I use VS Code, or grep, or TeamViewer. Is there something written in Rust that does that job, and how close does it get?</p>
+<p>Each of these projects also ships in its own way: an archive on GitHub, a Homebrew formula, a WinGet package, <code>cargo install</code>. Use several of them and you install each one a different way, then update each one the way you installed it.</p>
+<p>Rustyard answers the question, then installs what you pick, the same way on Windows, macOS and Linux.</p>
+<h2>{px_search}Search by what you already use</h2>
+<p>Type the name of a program you use. Rustyard lists the Rust apps that can replace it and says how well. A drop-in does the same job in the same way, so what you know carries over. A similar one covers much of the same but works its own way, and the listing says what is missing. Zed is like VS Code rather than a drop-in for it, for example, because many VS Code extensions have no Zed version yet, and its listing says so before you download anything.</p>
+<p>The catalog has {n} apps and knows a replacement for {m} programs. <a href="/alternatives/">See them by program</a>.</p>
+<h2>{px_verified}Where a download comes from</h2>
+<p>Before you approve an install, Rustyard tells you how the file will be checked: against a checksum the project published, a SHA-256 pinned in the registry, or the digest GitHub recorded at upload. If the file does not match, it is deleted and nothing is installed. If no checksum exists, you are told before you approve.</p>
+<p>A match shows that you got the file the project released. It does not show that the software is safe, and being written in Rust does not make it safe either. So projects that few people use yet are labelled New project, and before you install one, Rustyard shows how old it is, its stars, who publishes it and a link to the file on VirusTotal.</p>
+<p>Each app is a few lines of TOML in the repository. A manifest is data: there is no field for scripts or commands. Anyone can add an app with a pull request. CI checks the release files, the publisher and the dependencies, Claude reads the source, and the Linux programs are run once in a sandbox. When every check passes, the app is listed. When a check cannot decide, or a listed app changes, a maintainer looks. <a {TO_REPO} href="{REPO}/blob/main/docs/HOW-IT-WORKS.md#security">How the checks work</a>.</p>
+<h2>{px_oxidize}Replacing a tool, and undoing it</h2>
+<p><code>rustyard oxidize</code> looks at the programs on your computer and lists the ones that have a Rust alternative. <code>rustyard replace ripgrep</code> installs ripgrep and makes the <code>grep</code> command run ripgrep in new terminals, through one marked line in your shell profile. That line loads only in interactive shells, so scripts keep the real grep. <code>rustyard restore ripgrep</code> takes the line out again. The original program is never touched.</p>
+<h2>{px_list}What it does not do yet</h2>
+<ul>
+<li>Signature files are detected but not verified. Only checksums are.</li>
+<li>The Windows build is not code-signed yet, so SmartScreen may warn you the first time you open it.</li>
+<li>It lists only software written in Rust. If the best open-source replacement for a program is written in Go or C, you will not find it here. We keep the catalog to Rust to keep it focused, not because the Rust version is always better.</li>
+</ul>
+<h2>{px_tools}How we build it</h2>
+<p>Rustyard is one native program: the desktop app and the command line together, with no account and no telemetry. We build it with a lot of help from Claude Code. Every code change runs tests that install, update and remove real apps on Windows, Intel Macs and Linux.</p>
+<p>Anyone can read the catalog without a key, including scripts and AI agents, through a REST API, JSON files or two MCP servers. <a href="/agents/">Rustyard for agents</a>.</p>
+<h2>{px_plus}Help us get it right</h2>
+<p><a {TO_REPO} href="{REPO}/issues/new/choose">Open an issue</a> if you cannot find a Rust alternative for a program you use, or if a direct or partial label is wrong. To list an app, see <a {TO_REPO} href="{REPO}/blob/main/CONTRIBUTING.md#add-an-app">Add an app</a>. If you build something on the catalog, <a {TO_REPO} href="{REPO}/discussions/categories/show-and-tell">share it in Show and tell</a>.</p>
+<p><a class="button" href="/get/">Get Rustyard</a></p>
+</div>
+"#,
+        n = index.apps.len(),
+        m = replaced_programs(index),
+        px_bubble = pixel("bubble"),
+        px_search = pixel("search"),
+        px_verified = pixel("verified"),
+        px_oxidize = pixel("oxidize"),
+        px_list = pixel("list"),
+        px_tools = pixel("tools"),
+        px_plus = pixel("plus"),
+    );
+    let graph = vec![
+        json!({
+            "@type": "Article",
+            "headline": "Why we built Rustyard",
+            "url": format!("{SITE}/why/"),
+            "datePublished": "2026-12-19",
+            "author": { "@id": format!("{SITE}/#organization") },
+            "about": { "@id": format!("{SITE}/#app") },
+        }),
+        breadcrumbs(&[("Rustyard", ""), ("Why we built it", "why/")]),
+    ];
+    body.push_str(&json_ld(graph));
+    layout(
+        "Why we built Rustyard, the app store for Rust software",
+        "Why three people built Rustyard: search by the program you already use, honest direct and partial labels, checked downloads, and what it does not do yet.",
+        "why/",
+        &body,
+    )
+}
+
+fn about_page(index: &Index, faces: &Faces) -> String {
     let summary = esc(&credits::summary()).replace(
         credits::EMPLOYER.0,
         &format!(r#"<a href="{}">{}</a>"#, credits::EMPLOYER.1, credits::EMPLOYER.0),
     );
     let mut body = format!(
         r#"<header class="page-head"><h1>Who makes Rustyard</h1>
-<p class="intro">{summary} It is free and open source under the MIT license, and <a {TO_REPO} href="{REPO}/graphs/contributors">people outside the team</a> add apps and fixes too.</p></header>
+<p class="intro">{summary} It is free and open source under the MIT license, and <a {TO_REPO} href="{REPO}/graphs/contributors">people outside the team</a> add apps and fixes too. <a href="/why/">Why we built it</a>.</p></header>
 <ul class="people">
 "#
     );
@@ -1061,24 +1448,52 @@ fn about_page(index: &Index) -> String {
         links.push(format!(r#"<a href="{}">GitHub ({})</a>"#, esc(p.github), esc(p.login)));
         let _ = writeln!(
             body,
-            r#"<li id="{}"><h2>{}</h2><p>{}</p></li>"#,
+            r#"<li id="{}">{}<h2>{}</h2><p>{}</p></li>"#,
             esc(&p.login.to_lowercase()),
+            avatar(faces.team.iter().find(|c| c.login == p.login).unwrap_or(&Contributor {
+                login: p.login.to_string(),
+                avatar: None,
+            })),
             esc(p.name),
             links.join(" · ")
         );
     }
     body.push_str("</ul>\n");
-    let list = own_contributors();
-    let thanks = contributors(&list);
-    if !thanks.is_empty() {
-        let links: Vec<String> = thanks
+    let _ = writeln!(
+        body,
+        r#"<section class="block centred"><h2>Contributing</h2><p class="intro">Rustyard grows through the people who add apps to it.</p>{}</section>"#,
+        features(&[
+            (
+                "plus",
+                "Add an app",
+                &format!(
+                    r#"It takes a four-line file and a pull request. <a {TO_REPO} href="{REPO}/blob/main/CONTRIBUTING.md#add-an-app">How to add an app →</a>"#
+                )
+            ),
+            (
+                "bubble",
+                "Suggest one",
+                &format!(
+                    r#"Know a Rust app that belongs here? <a {TO_REPO} href="{REPO}/issues/new?template=app-suggestion.yml">Suggest it in an issue →</a>"#
+                )
+            ),
+        ])
+    );
+    if !faces.thanks.is_empty() {
+        let grid: String = faces
+            .thanks
             .iter()
-            .map(|l| format!(r#"<a {TO_REPO} href="https://github.com/{l}">{l}</a>"#))
+            .map(|c| {
+                format!(
+                    r#"<li><a {TO_REPO} href="https://github.com/{0}" title="{0}" aria-label="{0}">{1}</a></li>"#,
+                    c.login,
+                    avatar(c)
+                )
+            })
             .collect();
         let _ = writeln!(
             body,
-            r#"<section class="block"><h2>Thank you</h2><p class="intro">To everyone who added an app or a fix: {}.</p></section>"#,
-            links.join(", ")
+            r#"<section class="block centred contributors"><h2>Contributors</h2><p class="intro">Thank you to everyone who has added an app, fixed a bug or improved Rustyard.</p><ul class="faces">{grid}</ul></section>"#
         );
     }
     body.push_str(ARTWORK);
@@ -1111,26 +1526,194 @@ fn own_stars() -> Option<u64> {
     std::env::var("RUSTYARD_STARS").ok()?.trim().parse().ok()
 }
 
-/// GitHub logins of Rustyard's contributors, most commits first. The Site
+/// GitHub logins of Rustyard's contributors: the authors of merged pull
+/// requests, most first, then anyone else GitHub counts commits for. The Site
 /// workflow saves them to the file `RUSTYARD_CONTRIBUTORS` names, one a line.
 fn own_contributors() -> String {
-    std::env::var_os("RUSTYARD_CONTRIBUTORS")
+    file_named_by("RUSTYARD_CONTRIBUTORS")
+}
+
+/// The apps people added to the registry, newest first, as `<app id> <login>`
+/// a line. The Site workflow saves them to the file `RUSTYARD_CONTRIBUTED` names.
+fn own_contributed() -> String {
+    file_named_by("RUSTYARD_CONTRIBUTED")
+}
+
+fn file_named_by(var: &str) -> String {
+    std::env::var_os(var)
         .and_then(|path| std::fs::read_to_string(path).ok())
         .unwrap_or_default()
 }
 
-/// The people outside the team to thank: no team members, no bots, and only
-/// logins GitHub could have given, so each one is safe in a link.
+/// Someone outside the team, not a bot, with a login GitHub could have
+/// given, so it is safe in a link.
+fn outside_login(login: &str) -> bool {
+    !login.is_empty()
+        && login.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+        && !login.ends_with("-bot")
+        && !PEOPLE.iter().any(|p| p.login.eq_ignore_ascii_case(login))
+}
+
+/// The people outside the team to thank, each once.
 fn contributors(list: &str) -> Vec<&str> {
+    let mut seen = BTreeSet::new();
     list.lines()
         .map(str::trim)
-        .filter(|l| {
-            !l.is_empty()
-                && l.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
-                && !l.ends_with("-bot")
-                && !PEOPLE.iter().any(|p| p.login.eq_ignore_ascii_case(l))
-        })
+        .filter(|l| outside_login(l) && seen.insert(l.to_ascii_lowercase()))
         .collect()
+}
+
+/// The apps people outside the team added, newest first, with who added each.
+fn contributed(list: &str) -> Vec<(&str, &str)> {
+    list.lines()
+        .filter_map(|l| l.trim().split_once(' '))
+        .map(|(id, login)| (id, login.trim()))
+        .filter(|(_, login)| outside_login(login))
+        .collect()
+}
+
+/// Someone on the team or outside it, with the site's copy of their GitHub
+/// picture when it could be fetched.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Contributor {
+    login: String,
+    avatar: Option<Picture>,
+}
+
+/// The people the About page shows: the team, and the contributors to thank.
+#[derive(Debug, Default)]
+struct Faces {
+    team: Vec<Contributor>,
+    thanks: Vec<Contributor>,
+}
+
+/// The team and the people to thank, with the site's own copies of their
+/// GitHub pictures, so visitors never load one from GitHub.
+fn local_faces(out: &Path) -> Faces {
+    let list = own_contributors();
+    let team: Vec<&str> = PEOPLE.iter().map(|p| p.login).collect();
+    let thanks = contributors(&list);
+    let urls: Vec<String> = team.iter().chain(&thanks).map(|l| avatar_url(l)).collect();
+    let avatars = local_pictures(&urls, out, "avatars");
+    println!("fetched {} of {} pictures of people", avatars.len(), urls.len());
+    let with_pictures = |logins: Vec<&str>| {
+        logins
+            .into_iter()
+            .map(|login| Contributor {
+                login: login.to_string(),
+                avatar: avatars.get(&avatar_url(login)).cloned(),
+            })
+            .collect()
+    };
+    Faces {
+        team: with_pictures(team),
+        thanks: with_pictures(thanks),
+    }
+}
+
+fn avatar_url(login: &str) -> String {
+    format!("https://avatars.githubusercontent.com/{login}?size={ICON_SIZE}")
+}
+
+/// A contributor's picture, or the first letter of their login.
+fn avatar(c: &Contributor) -> String {
+    match &c.avatar {
+        Some(p) => format!(
+            r#"<img class="avatar" src="{}" width="40" height="40" alt="" loading="lazy">"#,
+            esc(&p.path)
+        ),
+        None => format!(
+            r#"<span class="avatar" aria-hidden="true">{}</span>"#,
+            initial(&c.login)
+        ),
+    }
+}
+
+fn initial(login: &str) -> String {
+    login.chars().take(1).flat_map(char::to_uppercase).collect()
+}
+
+const THANKS_W: usize = 720;
+const THANKS_COLUMNS: usize = 8;
+const THANKS_CELL_H: usize = 96;
+const THANKS_PICTURE: usize = 56;
+/// Longer logins are cut short to fit under their picture.
+const THANKS_LOGIN_CHARS: usize = 13;
+
+/// The contributors as pictures with their logins, light and dark, for the
+/// README. GitHub shows a README's SVG as an image, which loads nothing from
+/// elsewhere, so the pictures are inside it.
+fn contributor_files(thanks: &[Contributor]) -> Vec<(&'static str, String)> {
+    if thanks.is_empty() {
+        return Vec::new();
+    }
+    [
+        ("contributors-light.svg", "#4a4945", "#e8e6dc"),
+        ("contributors-dark.svg", "#d6d2ca", "#3b3934"),
+    ]
+    .into_iter()
+    .map(|(file, text, edge)| (file, contributor_svg(thanks, text, edge)))
+    .collect()
+}
+
+fn contributor_svg(thanks: &[Contributor], text: &str, edge: &str) -> String {
+    use base64::Engine as _;
+    let cell_w = THANKS_W / THANKS_COLUMNS;
+    let height = thanks.len().div_ceil(THANKS_COLUMNS) * THANKS_CELL_H;
+    let logins: Vec<&str> = thanks.iter().map(|c| c.login.as_str()).collect();
+    let mut svg = format!(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="{THANKS_W}" height="{height}" viewBox="0 0 {THANKS_W} {height}" role="img" aria-label="Rustyard's contributors: {}">"#,
+        esc(&logins.join(", "))
+    );
+    let _ = write!(
+        svg,
+        r#"<style>.t{{font:12px -apple-system,"Segoe UI",Helvetica,Arial,sans-serif;fill:{text}}}.l{{font-size:22px;font-weight:600}}</style><defs><clipPath id="round" clipPathUnits="objectBoundingBox"><circle cx=".5" cy=".5" r=".5"/></clipPath></defs>"#
+    );
+    for (row, people) in thanks.chunks(THANKS_COLUMNS).enumerate() {
+        let left = (THANKS_W - people.len() * cell_w) / 2;
+        let top = row * THANKS_CELL_H + 8;
+        for (i, c) in people.iter().enumerate() {
+            let cx = left + i * cell_w + cell_w / 2;
+            let r = THANKS_PICTURE / 2;
+            match &c.avatar {
+                Some(p) => {
+                    let _ = write!(
+                        svg,
+                        r#"<image href="data:image/png;base64,{}" x="{}" y="{top}" width="{THANKS_PICTURE}" height="{THANKS_PICTURE}" clip-path="url(#round)"/>"#,
+                        base64::engine::general_purpose::STANDARD.encode(&p.png),
+                        cx - r
+                    );
+                }
+                None => {
+                    let _ = write!(
+                        svg,
+                        r#"<circle cx="{cx}" cy="{}" r="{r}" fill="{edge}"/><text class="t l" x="{cx}" y="{}" text-anchor="middle">{}</text>"#,
+                        top + r,
+                        top + r + 8,
+                        esc(&initial(&c.login))
+                    );
+                }
+            }
+            let _ = write!(
+                svg,
+                r#"<circle cx="{cx}" cy="{}" r="{r}" fill="none" stroke="{edge}"/><text class="t" x="{cx}" y="{}" text-anchor="middle">{}</text>"#,
+                top + r,
+                top + THANKS_PICTURE + 20,
+                esc(&short_login(&c.login))
+            );
+        }
+    }
+    svg.push_str("</svg>\n");
+    svg
+}
+
+fn short_login(login: &str) -> String {
+    if login.chars().count() <= THANKS_LOGIN_CHARS {
+        return login.to_string();
+    }
+    let mut short: String = login.chars().take(THANKS_LOGIN_CHARS - 1).collect();
+    short.push('…');
+    short
 }
 
 /// When each of Rustyard's stars was given, as Unix seconds, oldest first.
@@ -1196,121 +1779,408 @@ fn moment(t: i64, span: i64) -> String {
     }
 }
 
-/// The smallest of 1, 2 or 5 times a power of ten that is at least `n`.
-fn round_step(n: usize) -> usize {
+/// The step between the chart's grid lines and how many there are: three to
+/// five steps of 1, 1.5, 2, 2.5, 3 or 5 times a power of ten, with the
+/// lowest top that still clears `total`.
+fn chart_scale(total: usize) -> (usize, usize) {
+    let target = total + 1;
+    let mut best: Option<(usize, usize)> = None;
     let mut magnitude = 1;
-    loop {
-        for f in [1, 2, 5] {
-            if f * magnitude >= n {
-                return f * magnitude;
+    while magnitude <= target {
+        for step in [2, 3, 4, 5, 6, 10]
+            .map(|f| magnitude * f / 2)
+            .into_iter()
+            .filter(|&s| s > 0)
+        {
+            let lines = target.div_ceil(step);
+            if (3..=5).contains(&lines) && best.is_none_or(|(s, l)| step * lines < s * l) {
+                best = Some((step, lines));
             }
         }
         magnitude *= 10;
     }
+    best.unwrap_or((1, target))
 }
 
-/// How Rustyard's stars added up from the first one to `now`, as a line
-/// chart. Each column names its count on hover. Empty without star times.
-fn star_chart(times: &[i64], now: i64) -> String {
-    const SAMPLES: usize = 48;
-    const LEFT: f64 = 44.0;
-    const RIGHT: f64 = 624.0;
-    const BOTTOM: f64 = 188.0;
-    const TOP: f64 = 18.0;
+const SCENE_W: i64 = 720;
+const SCENE_H: i64 = 300;
+/// Where the yard art from the site's footer starts; the sky above it is
+/// filled with its top colour.
+const YARD_TOP: i64 = 48;
+const BOARD: (i64, i64, i64, i64) = (16, 14, 452, 214);
+const SCREEN: (i64, i64, i64, i64) = (26, 24, 442, 204);
+const PLOT_LEFT: i64 = 76;
+const PLOT_RIGHT: i64 = 426;
+const PLOT_TOP: i64 = 64;
+const PLOT_BOTTOM: i64 = 170;
+const POSTS: [i64; 2] = [92, 368];
+const GROUND: i64 = 276;
+const HEADLINE_X: i64 = 478;
+const INK: &str = "#1c1411";
+
+/// One theme of the star chart: the site's dusk yard for light, its night
+/// yard for dark.
+struct Scene {
+    file: &'static str,
+    yard: &'static str,
+    sky_top: &'static str,
+    screen: &'static str,
+    grid: &'static str,
+    label: &'static str,
+    title: &'static str,
+    line: &'static str,
+    lamp: &'static str,
+    count: &'static str,
+    count_shadow: &'static str,
+    star: &'static str,
+    caption: &'static str,
+}
+
+const SCENES: [Scene; 2] = [
+    Scene {
+        file: "stars-light.svg",
+        yard: include_str!("../../../../site/art/footer.svg"),
+        sky_top: "#faf9f5",
+        screen: "#fffaf3",
+        grid: "#eadccb",
+        label: "#7a6a5c",
+        title: "#b5400f",
+        line: "#f05000",
+        lamp: "#5a544d",
+        count: INK,
+        count_shadow: "#fd5501",
+        star: "#fd5501",
+        caption: "#3b2a22",
+    },
+    Scene {
+        file: "stars-dark.svg",
+        yard: include_str!("../../../../site/art/footer-night.svg"),
+        sky_top: "#191816",
+        screen: "#1d191c",
+        grid: "#352d32",
+        label: "#a8a39a",
+        title: "#ff7f3a",
+        line: "#ff7f3a",
+        lamp: "#ffd28a",
+        count: "#fff1e0",
+        count_shadow: "#c23e02",
+        star: "#ff7f3a",
+        caption: "#d9d3c8",
+    },
+];
+
+/// The yard art's drawing without its own `<svg>` element, to place inside
+/// the chart.
+fn yard_drawing(svg: &str) -> &str {
+    let start = svg.find('>').map_or(0, |i| i + 1);
+    let end = svg.rfind("</svg>").unwrap_or(svg.len());
+    &svg[start..end]
+}
+
+/// The rows of a glyph in the yard's 5-by-7 stencil type.
+fn stencil(c: char) -> &'static [&'static str; 7] {
+    match c {
+        '0' => &[".###.", "#...#", "#...#", "#...#", "#...#", "#...#", ".###."],
+        '1' => &["..#..", ".##..", "..#..", "..#..", "..#..", "..#..", ".###."],
+        '2' => &[".###.", "#...#", "....#", "...#.", "..#..", ".#...", "#####"],
+        '3' => &["#####", "...#.", "..#..", "...#.", "....#", "#...#", ".###."],
+        '4' => &["...#.", "..##.", ".#.#.", "#..#.", "#####", "...#.", "...#."],
+        '5' => &["#####", "#....", "####.", "....#", "....#", "#...#", ".###."],
+        '6' => &["..##.", ".#...", "#....", "####.", "#...#", "#...#", ".###."],
+        '7' => &["#####", "....#", "...#.", "..#..", ".#...", ".#...", ".#..."],
+        '8' => &[".###.", "#...#", "#...#", ".###.", "#...#", "#...#", ".###."],
+        '9' => &[".###.", "#...#", "#...#", ".####", "....#", "...#.", ".##.."],
+        ',' => &["..", "..", "..", "..", "..", ".#", "#."],
+        'A' => &[".###.", "#...#", "#...#", "#####", "#...#", "#...#", "#...#"],
+        'B' => &["####.", "#...#", "#...#", "####.", "#...#", "#...#", "####."],
+        'G' => &[".####", "#....", "#....", "#.###", "#...#", "#...#", ".###."],
+        'H' => &["#...#", "#...#", "#...#", "#####", "#...#", "#...#", "#...#"],
+        'I' => &["###", ".#.", ".#.", ".#.", ".#.", ".#.", "###"],
+        'N' => &["#...#", "##..#", "#.#.#", "#..##", "#...#", "#...#", "#...#"],
+        'O' => &[".###.", "#...#", "#...#", "#...#", "#...#", "#...#", ".###."],
+        'R' => &["####.", "#...#", "#...#", "####.", "#.#..", "#..#.", "#...#"],
+        'S' => &[".####", "#....", "#....", ".###.", "....#", "....#", "####."],
+        'T' => &["#####", "..#..", "..#..", "..#..", "..#..", "..#..", "..#.."],
+        'U' => &["#...#", "#...#", "#...#", "#...#", "#...#", "#...#", ".###."],
+        'Y' => &["#...#", "#...#", ".#.#.", "..#..", "..#..", "..#..", "..#.."],
+        '*' => &[
+            "...#...", "..###..", "#######", ".#####.", "..###..", ".##.##.", "##...##",
+        ],
+        _ => &["...", "...", "...", "...", "...", "...", "..."],
+    }
+}
+
+/// Text in stencil type as one path of `unit`-sized pixels, and the width
+/// it takes.
+fn stencil_path(text: &str, x: i64, y: i64, unit: i64) -> (String, i64) {
+    let mut d = String::new();
+    let mut left = x;
+    for c in text.chars() {
+        let rows = stencil(c);
+        for (r, row) in rows.iter().enumerate() {
+            let mut run: Option<i64> = None;
+            for (k, on) in row.chars().map(|p| p == '#').chain([false]).enumerate() {
+                let k = k as i64;
+                match (on, run) {
+                    (true, None) => run = Some(k),
+                    (false, Some(start)) => {
+                        let _ = write!(
+                            d,
+                            "M{} {}h{}v{unit}h-{}z",
+                            left + start * unit,
+                            y + r as i64 * unit,
+                            (k - start) * unit,
+                            (k - start) * unit
+                        );
+                        run = None;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        left += (rows[0].len() as i64 + 1) * unit;
+    }
+    (d, left - x - unit)
+}
+
+fn grouped(n: usize) -> String {
+    let digits = n.to_string();
+    let mut out = String::new();
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// The billboard the graph hangs on: two posts, a rust frame
+/// with bolts and a lid, and two lamps on top.
+fn billboard(svg: &mut String, scene: &Scene) {
+    let (left, top, right, bottom) = BOARD;
+    for x in POSTS {
+        let _ = write!(
+            svg,
+            r##"<rect x="{x}" y="{bottom}" width="12" height="{}" fill="{INK}"/><rect x="{}" y="{bottom}" width="8" height="{}" fill="#4a4540"/><rect x="{}" y="{bottom}" width="2" height="{}" fill="#5a544d"/>"##,
+            GROUND - bottom,
+            x + 2,
+            GROUND - bottom - 2,
+            x + 2,
+            GROUND - bottom - 2
+        );
+    }
+    for x in [POSTS[0] + 30, POSTS[1] - 18] {
+        let _ = write!(
+            svg,
+            r##"<rect x="{x}" y="4" width="2" height="10" fill="{INK}"/><rect x="{}" y="0" width="16" height="8" fill="{INK}"/><rect x="{}" y="2" width="12" height="4" fill="{}"/>"##,
+            x - 7,
+            x - 5,
+            scene.lamp
+        );
+    }
+    let (w, h) = (right - left, bottom - top);
+    let _ = write!(
+        svg,
+        r##"<rect x="{}" y="{top}" width="{}" height="{h}" fill="{INK}"/><rect x="{left}" y="{}" width="{w}" height="{}" fill="{INK}"/><rect x="{}" y="{}" width="{}" height="{}" fill="#c23e02"/><rect x="{}" y="{}" width="{}" height="4" fill="#ff7f3a"/><rect x="{}" y="{}" width="{}" height="4" fill="#87300b"/><rect x="{}" y="{}" width="{}" height="2" fill="url(#bolts)"/><rect x="{}" y="{}" width="{}" height="2" fill="url(#bolts)"/>"##,
+        left + 2,
+        w - 4,
+        top + 2,
+        h - 4,
+        left + 2,
+        top + 2,
+        w - 4,
+        h - 4,
+        left + 2,
+        top + 2,
+        w - 4,
+        left + 2,
+        bottom - 6,
+        w - 4,
+        left + 8,
+        top + 3,
+        w - 16,
+        left + 8,
+        bottom - 5,
+        w - 16,
+    );
+    let (sl, st, sr, sb) = SCREEN;
+    let _ = write!(
+        svg,
+        r#"<rect x="{}" y="{}" width="{}" height="{}" fill="{INK}"/><rect x="{sl}" y="{st}" width="{}" height="{}" fill="{}"/>"#,
+        sl - 2,
+        st - 2,
+        sr - sl + 4,
+        sb - st + 4,
+        sr - sl,
+        sb - st,
+        scene.screen
+    );
+}
+
+/// How Rustyard's stars added up: a line graph on a billboard in the yard
+/// from the site's footer, at dusk for light and at night for dark, with the
+/// count in the yard's stencil type beside it. Drawn whole with its own
+/// colours, so it also stands alone as an image. Empty without star times.
+fn star_scene(times: &[i64], now: i64, scene: &Scene) -> String {
     let Some(&first) = times.first() else {
         return String::new();
     };
     let total = times.len();
     let span = (now - first).max(3600);
-    let step = round_step(total.div_ceil(4));
-    let ceiling = (step * 4) as f64;
-    let x = |i: usize| LEFT + (RIGHT - LEFT) * i as f64 / SAMPLES as f64;
-    let y = |n: usize| BOTTOM - (BOTTOM - TOP) * n as f64 / ceiling;
-    let samples: Vec<(i64, usize)> = (0..=SAMPLES)
-        .map(|i| {
-            let t = first + span * i as i64 / SAMPLES as i64;
-            (t, times.partition_point(|&s| s <= t))
-        })
-        .collect();
-    let line: Vec<String> = samples
-        .iter()
-        .enumerate()
-        .map(|(i, &(_, n))| format!("{:.1} {:.1}", x(i), y(n)))
-        .collect();
-    let line = format!("M{}", line.join(" L"));
+    let (step, lines) = chart_scale(total);
+    let ceiling = (step * lines) as f64;
+    let height = (PLOT_BOTTOM - PLOT_TOP) as f64;
+    let y_of = |n: usize| PLOT_BOTTOM as f64 - height * n as f64 / ceiling;
+    let width = PLOT_RIGHT - PLOT_LEFT;
+    let at = |x: i64| first + span * x / width;
+
     let mut svg = format!(
-        r#"<svg viewBox="0 0 640 222" role="img" aria-label="GitHub stars for Rustyard: {total} by {}, counted from the first star on {} (UTC)">"#,
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="{SCENE_W}" height="{SCENE_H}" viewBox="0 0 {SCENE_W} {SCENE_H}" role="img" aria-label="GitHub stars for Rustyard: {total} by {}, counted from the first star on {} (UTC)">"#,
         moment(now, span),
         moment(first, span)
     );
-    for k in 0..=4 {
-        let gy = y(step * k);
-        let _ = write!(
-            svg,
-            r#"<line class="sh-grid" x1="{LEFT}" x2="{RIGHT}" y1="{gy:.1}" y2="{gy:.1}"/><text class="sh-axis" x="36" y="{:.1}" text-anchor="end">{}</text>"#,
-            gy + 4.0,
-            stars((step * k) as u64)
-        );
-    }
-    for (i, anchor) in [(0, "start"), (SAMPLES / 2, "middle"), (SAMPLES, "end")] {
-        let _ = write!(
-            svg,
-            r#"<text class="sh-axis" x="{:.1}" y="212" text-anchor="{anchor}">{}</text>"#,
-            x(i),
-            moment(samples[i].0, span)
-        );
-    }
     let _ = write!(
         svg,
-        r#"<path class="sh-area" d="{line} L{RIGHT} {BOTTOM} L{LEFT} {BOTTOM} Z"/><path class="sh-line" d="{line}"/><circle class="sh-end" cx="{RIGHT}" cy="{:.1}" r="4"/><text class="sh-total" x="{:.1}" y="{:.1}" text-anchor="end">{total}</text>"#,
-        y(total),
-        RIGHT - 8.0,
-        y(total) - 8.0
+        r#"<style>.t{{font:13px ui-monospace,"SF Mono",Menlo,Consolas,monospace}}</style><defs><linearGradient id="fade" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="{0}" stop-opacity=".32"/><stop offset="1" stop-color="{0}" stop-opacity="0"/></linearGradient><pattern id="bolts" width="16" height="2" patternUnits="userSpaceOnUse"><rect width="2" height="2" fill="{INK}" fill-opacity=".55"/></pattern></defs>"#,
+        scene.line
     );
-    let width = (RIGHT - LEFT) / SAMPLES as f64;
-    for (i, &(t, n)) in samples.iter().enumerate() {
+    let _ = write!(
+        svg,
+        r#"<g shape-rendering="crispEdges"><rect width="{SCENE_W}" height="{}" fill="{}"/><svg y="{YARD_TOP}" width="{SCENE_W}" height="{}" viewBox="0 0 1600 560">{}</svg>"#,
+        YARD_TOP + 1,
+        scene.sky_top,
+        SCENE_H - YARD_TOP,
+        yard_drawing(scene.yard)
+    );
+    billboard(&mut svg, scene);
+
+    let (title, _) = stencil_path("STAR HISTORY", SCREEN.0 + 14, SCREEN.1 + 12, 2);
+    let _ = write!(svg, r#"<path d="{title}" fill="{}"/>"#, scene.title);
+    for k in 0..=lines {
+        let y = y_of(step * k).round() as i64;
         let _ = write!(
             svg,
-            r#"<rect class="sh-hit" x="{:.1}" y="{TOP}" width="{width:.1}" height="{}"><title>{n} stars by {} UTC</title></rect>"#,
-            x(i) - width / 2.0,
-            BOTTOM - TOP,
-            moment(t, span)
+            r#"<rect x="{PLOT_LEFT}" y="{y}" width="{width}" height="1" fill="{}"/>"#,
+            if k == 0 { scene.label } else { scene.grid }
         );
     }
-    svg.push_str("</svg>");
+    svg.push_str("</g>");
+
+    let recent = total - times.partition_point(|&t| t <= now - 86_400);
+    let note = if recent > 0 {
+        format!("+{} in the last day", grouped(recent))
+    } else {
+        format!("since {}", moment(first, 400 * 86_400))
+    };
+    let _ = write!(
+        svg,
+        r#"<text class="t" x="{}" y="{}" text-anchor="end" fill="{}">{note}</text>"#,
+        SCREEN.2 - 14,
+        SCREEN.1 + 25,
+        scene.label
+    );
+    for k in 0..=lines {
+        let _ = write!(
+            svg,
+            r#"<text class="t" x="{}" y="{:.0}" text-anchor="end" fill="{}">{}</text>"#,
+            PLOT_LEFT - 10,
+            y_of(step * k) + 4.0,
+            scene.label,
+            grouped(step * k)
+        );
+    }
+    for (x, anchor) in [(0, "start"), (width / 2, "middle"), (width, "end")] {
+        let _ = write!(
+            svg,
+            r#"<text class="t" x="{}" y="{}" text-anchor="{anchor}" fill="{}">{}</text>"#,
+            PLOT_LEFT + x,
+            PLOT_BOTTOM + 22,
+            scene.label,
+            moment(at(x), span)
+        );
+    }
+
+    let mut line = String::new();
+    for x in (0..width).step_by(2).chain([width]) {
+        let n = times.partition_point(|&s| s <= at(x));
+        let _ = write!(
+            line,
+            "{}{} {:.1}",
+            if line.is_empty() { "M" } else { "L" },
+            PLOT_LEFT + x,
+            y_of(n)
+        );
+    }
+    let end_y = y_of(total);
+    let _ = write!(
+        svg,
+        r#"<path d="{line}L{PLOT_RIGHT} {PLOT_BOTTOM}L{PLOT_LEFT} {PLOT_BOTTOM}Z" fill="url(#fade)"/><path d="{line}" fill="none" stroke="{0}" stroke-width="2.5" stroke-linejoin="round" stroke-linecap="round"/><circle cx="{PLOT_RIGHT}" cy="{end_y:.1}" r="9" fill="{0}" fill-opacity=".2"/><circle cx="{PLOT_RIGHT}" cy="{end_y:.1}" r="4.5" fill="{0}" stroke="{1}" stroke-width="2"/>"#,
+        scene.line, scene.screen
+    );
+
+    let count = grouped(total);
+    let unit = if count.len() > 5 { 5 } else { 6 };
+    let (shadow, _) = stencil_path(&count, HEADLINE_X + unit / 2 + 1, 62 + unit / 2 + 1, unit);
+    let (digits, used) = stencil_path(&count, HEADLINE_X, 62, unit);
+    let star_x = HEADLINE_X + used + 2 * unit;
+    let (star_shadow, _) = stencil_path("*", star_x + unit / 2 + 1, 62 + unit / 2 + 1, unit);
+    let (star, _) = stencil_path("*", star_x, 62, unit);
+    let (caption, _) = stencil_path("STARS ON GITHUB", HEADLINE_X, 62 + 7 * unit + 14, 2);
+    let _ = write!(
+        svg,
+        r#"<g shape-rendering="crispEdges"><path d="{shadow}{star_shadow}" fill="{}"/><path d="{digits}" fill="{}"/><path d="{star}" fill="{}"/><path d="{caption}" fill="{}"/></g></svg>"#,
+        scene.count_shadow, scene.count, scene.star, scene.caption
+    );
+    svg.push('\n');
     svg
 }
 
-/// The star chart as files of its own, `stars-dark.svg` and `stars-light.svg`,
-/// for the README. GitHub's image proxy keeps them no longer than the
-/// Pages cache allows, so the README's chart follows each hourly build.
+/// The star chart as files of its own, `stars-light.svg` and
+/// `stars-dark.svg`, for the README and the home page. GitHub's image proxy
+/// keeps them no longer than the Pages cache allows, so the README's chart
+/// follows each hourly build.
 fn star_chart_files(times: &[i64], now: i64) -> Vec<(&'static str, String)> {
-    let chart = star_chart(times, now);
-    let Some((open, rest)) = chart.split_once('>') else {
+    if times.is_empty() {
         return Vec::new();
-    };
-    let open = open.replacen(
-        "<svg ",
-        r#"<svg xmlns="http://www.w3.org/2000/svg" width="640" height="222" "#,
-        1,
-    );
-    [
-        ("stars-dark.svg", "#302e2a", "#a8a39a", "#f0814a", "#f2efe8"),
-        ("stars-light.svg", "#efece3", "#6b6a65", "#c2410c", "#2b2a27"),
-    ]
-    .into_iter()
-    .map(|(name, line, muted, chart, head)| {
-        let style = format!(
-            r#"<style>.sh-grid{{stroke:{line}}}.sh-axis{{fill:{muted};font:11px {SVG_FONT}}}.sh-area{{fill:#fd5501;fill-opacity:0.1}}.sh-line{{fill:none;stroke:{chart};stroke-width:2;stroke-linejoin:round;stroke-linecap:round}}.sh-end{{fill:{chart}}}.sh-total{{fill:{head};font:600 13px {SVG_FONT}}}.sh-hit{{fill:transparent}}</style>"#
-        );
-        (name, format!("{open}>{style}{rest}\n"))
-    })
-    .collect()
+    }
+    SCENES.iter().map(|s| (s.file, star_scene(times, now, s))).collect()
 }
 
-/// Geist can't load inside an image on GitHub, so the files use the system's
-/// own sans.
-const SVG_FONT: &str = r#"-apple-system,BlinkMacSystemFont,"Segoe UI",system-ui,sans-serif"#;
+/// The star chart for the home page: the light and dark files, shown by
+/// theme, under a layer that names the count at each point on hover.
+fn star_chart(times: &[i64], now: i64) -> String {
+    let Some(&first) = times.first() else {
+        return String::new();
+    };
+    let span = (now - first).max(3600);
+    let label = format!(
+        "GitHub stars for Rustyard: {} by {}, counted from the first star on {} (UTC)",
+        times.len(),
+        moment(now, span),
+        moment(first, span)
+    );
+    let [light, dark] = SCENES
+        .each_ref()
+        .map(|s| versioned(s.file, star_scene(times, now, s).as_bytes()));
+    const GROUPS: i64 = 14;
+    let width = (PLOT_RIGHT - PLOT_LEFT) / GROUPS;
+    let mut hits = String::new();
+    for g in 0..GROUPS {
+        let t = first + span * (g + 1) / GROUPS;
+        let _ = write!(
+            hits,
+            r#"<rect class="sh-hit" x="{}" y="{PLOT_TOP}" width="{width}" height="{}"><title>{} stars by {} UTC</title></rect>"#,
+            PLOT_LEFT + g * width,
+            PLOT_BOTTOM - PLOT_TOP,
+            times.partition_point(|&s| s <= t),
+            moment(t, span)
+        );
+    }
+    format!(
+        r#"<div class="sh"><img class="sh-light" src="{light}" width="{SCENE_W}" height="{SCENE_H}" alt="{label}"><img class="sh-dark" src="{dark}" width="{SCENE_W}" height="{SCENE_H}" alt="{label}"><svg class="sh-hits" viewBox="0 0 {SCENE_W} {SCENE_H}" aria-hidden="true">{hits}</svg></div>"#
+    )
+}
 
 fn unix_now() -> i64 {
     std::time::SystemTime::now()
@@ -1432,17 +2302,18 @@ fn tile(app: &App) -> String {
             r#"<img class="tile" src="{}" width="44" height="44" alt="" loading="lazy">"#,
             esc(url)
         ),
-        None => {
-            let letter: String = app
-                .manifest
-                .name
-                .chars()
-                .find(|c| c.is_alphanumeric())
-                .map(|c| c.to_uppercase().collect())
-                .unwrap_or_default();
-            format!(r#"<span class="tile" aria-hidden="true">{}</span>"#, esc(&letter))
-        }
+        None => letter_tile(&app.manifest.name),
     }
+}
+
+/// The first letter of `name`, where there is no logo to show.
+fn letter_tile(name: &str) -> String {
+    let letter: String = name
+        .chars()
+        .find(|c| c.is_alphanumeric())
+        .map(|c| c.to_uppercase().collect())
+        .unwrap_or_default();
+    format!(r#"<span class="tile" aria-hidden="true">{}</span>"#, esc(&letter))
 }
 
 /// What an application replaces, by display name.
@@ -1488,24 +2359,14 @@ fn os_keys(app: &App) -> String {
 }
 
 fn card(index: &Index, app: &App) -> String {
-    let all_direct = app
-        .manifest
-        .alternatives_to
-        .iter()
-        .all(|a| a.relation() == Relation::Direct);
-    card_replacing(app, &replaces(index, app), all_direct)
+    let direct = app.manifest.overall_relation() == Relation::Direct;
+    card_replacing(app, &replaces(index, app), direct)
 }
 
 /// How strongly a card's pixel top is coloured: five steps by how much of
 /// the app's code is Rust, so the more Rust, the more orange.
-fn rust_shade(percent: u8) -> &'static str {
-    match percent {
-        95.. => "rust-5",
-        85..=94 => "rust-4",
-        70..=84 => "rust-3",
-        50..=69 => "rust-2",
-        _ => "rust-1",
-    }
+fn rust_shade(percent: u8) -> String {
+    format!("rust-{}", rust_step(percent))
 }
 
 /// A release tag as a card shows it: "v1.2.3" for a plain version, and the
@@ -1520,17 +2381,20 @@ fn card_version(tag: &str) -> String {
     }
 }
 
-/// A card that names `old` as what the app is for, with how closely it
-/// replaces them. crates/site-web swaps the names in `<s>` for the one a search
-/// matched and marks it partial or not, and the stylesheet shows the Direct
-/// or Partial badge to match.
+/// A card that says what the app is to `old` in the app's words: "Drop-in
+/// for grep." or "Like VS Code.". crates/site-web swaps the names in `<s>` for
+/// the one a search matched, and the lead with them.
 fn card_replacing(app: &App, old: &[String], direct: bool) -> String {
-    let flag = flags(app);
-    let struck = if direct { "<s>" } else { r#"<s class="partial">"# };
+    let (struck, lead) = if direct {
+        ("<s>", DROP_IN_LEAD)
+    } else {
+        (r#"<s class="partial">"#, SIMILAR_LEAD)
+    };
     let updated = updated_at(app);
-    let rust = match app.meta.rust_percent {
-        0 => String::new(),
-        p => format!("<span>{p}% Rust</span>"),
+    let rust = match (app.meta.rust_percent, app.partial_rust_note()) {
+        (0, _) => String::new(),
+        (p, Some(note)) => format!(r#"<span title="{}">{p}% Rust</span>"#, esc(&note)),
+        (p, None) => format!("<span>{p}% Rust</span>"),
     };
     let ver = app
         .meta
@@ -1539,7 +2403,7 @@ fn card_replacing(app: &App, old: &[String], direct: bool) -> String {
         .map(|v| format!(r#"<span class="ver">{}</span>"#, esc(&card_version(v))))
         .unwrap_or_default();
     format!(
-        r#"<a class="card {dissolve}" href="/apps/{id}/" data-id="{id}" data-stars="{n}" data-updated="{updated}" data-name="{sort}" data-os="{os}" data-category="{cat}"><span class="card-top">{tile}{fit}</span><span class="what"><strong>{name}{flag}</strong><span class="for">for {struck}{old}</s>.</span><span class="about">{about}</span></span><span class="meta">{stars}{rust}{ver}</span></a>
+        r#"<a class="card {dissolve}" href="/apps/{id}/" data-id="{id}" data-stars="{n}" data-updated="{updated}" data-name="{sort}" data-os="{os}" data-category="{cat}"><span class="card-top">{tile}</span><span class="what"><strong>{name}</strong><span class="for">{lead}{struck}{old}</s>.</span><span class="about">{about}</span></span><span class="meta">{stars}{rust}{notes}{ver}</span></a>
 "#,
         dissolve = rust_shade(app.meta.rust_percent),
         id = esc(app.id()),
@@ -1549,7 +2413,7 @@ fn card_replacing(app: &App, old: &[String], direct: bool) -> String {
         os = os_keys(app),
         cat = esc(app.manifest.category.as_deref().unwrap_or_default()),
         tile = tile(app),
-        fit = fit_badges(),
+        notes = footer_labels(app),
         old = esc(&old.join(", ")),
         name = esc(&app.manifest.name),
         about = esc(app.description()),
@@ -1557,9 +2421,20 @@ fn card_replacing(app: &App, old: &[String], direct: bool) -> String {
     )
 }
 
-/// Both badges; the stylesheet shows the one that matches the card's `<s>`.
-fn fit_badges() -> &'static str {
-    r#"<span class="fit direct" title="Same job, same way of working."><span class="mark" aria-hidden="true"></span>Direct</span><span class="fit partial" title="Overlaps, but works differently."><span class="mark" aria-hidden="true"></span>Partial</span>"#
+const DROP_IN_LEAD: &str = r#"<span class="lead" title="Same job, same way of working.">Drop-in for </span>"#;
+const SIMILAR_LEAD: &str = r#"<span class="lead" title="Covers much of the same, but works its own way.">Like </span>"#;
+
+/// Unofficial and New project as quiet words in a card's footer, each
+/// explained on hover.
+fn footer_labels(app: &App) -> String {
+    [
+        app.unofficial_note().map(|n| ("Unofficial", n)),
+        app.new_project_note().map(|n| ("New", n)),
+    ]
+    .into_iter()
+    .flatten()
+    .map(|(word, note)| format!(r#"<span class="note" title="{}">{word}</span>"#, esc(&note)))
+    .collect()
 }
 
 /// What the front page's search reads (crates/site-web): registry/index.json
@@ -1879,25 +2754,59 @@ fn today() -> u64 {
         .map_or(0, |d| d.as_secs() / 86_400)
 }
 
-/// A few of the most starred all-Rust apps with a logo and a program they
-/// replace, a different few each `day`, most starred first.
-fn popular_picks(index: &Index, day: u64) -> Vec<&App> {
+/// How many of the newest apps from contributors the store window picks from.
+const CONTRIBUTED_POOL: usize = 8;
+/// How many of the store window's apps come from contributors: one a row.
+const CONTRIBUTED_SHOWN: usize = 2;
+
+/// `shown` of the most starred all-Rust apps with a logo and a program they
+/// replace, leaving out `skip`, a different few each `day`, most starred first.
+fn popular_picks<'a>(index: &'a Index, day: u64, shown: usize, skip: &[&str]) -> Vec<&'a App> {
     let mut pool: Vec<&App> = index
         .apps
         .iter()
-        .filter(|a| !a.partial_rust() && !replaces(index, a).is_empty())
+        .filter(|a| !a.partial_rust() && !replaces(index, a).is_empty() && !skip.contains(&a.id()))
         .collect();
     pool.sort_by_key(|a| (!tile(a).starts_with("<img"), std::cmp::Reverse(a.meta.stars)));
     pool.truncate(POPULAR_POOL);
-    let mut seed = day;
-    let shown = POPULAR_SHOWN.min(pool.len());
+    draw(&mut pool, shown, day);
+    pool.sort_by_key(|a| std::cmp::Reverse(a.meta.stars));
+    pool
+}
+
+/// Keeps `shown` of `pool`, picked by `seed`, the same ones for the same seed.
+fn draw<T>(pool: &mut Vec<T>, shown: usize, mut seed: u64) {
+    let shown = shown.min(pool.len());
     for i in 0..shown {
         let j = i + (splitmix64(&mut seed) % (pool.len() - i) as u64) as usize;
         pool.swap(i, j);
     }
     pool.truncate(shown);
-    pool.sort_by_key(|a| std::cmp::Reverse(a.meta.stars));
-    pool
+}
+
+/// A store window app, and who added it when that was someone outside the team.
+type Pick<'a> = (&'a App, Option<&'a str>);
+
+/// Today's store window: popular apps, and in the middle of each row one of
+/// the newest apps from contributors.
+fn store_picks<'a>(index: &'a Index, added: &[(&'a str, &'a str)], day: u64) -> Vec<Pick<'a>> {
+    let mut fresh: Vec<(&App, &str)> = added
+        .iter()
+        .filter_map(|(id, login)| index.apps.iter().find(|a| a.id() == *id).map(|a| (a, *login)))
+        .filter(|(a, _)| !a.partial_rust() && !a.meta.archived)
+        .take(CONTRIBUTED_POOL)
+        .collect();
+    fresh.sort_by_key(|(a, _)| !tile(a).starts_with("<img"));
+    draw(&mut fresh, CONTRIBUTED_SHOWN, day.rotate_left(17));
+    let skip: Vec<&str> = fresh.iter().map(|(a, _)| a.id()).collect();
+    let mut picks: Vec<Pick> = popular_picks(index, day, POPULAR_SHOWN - fresh.len(), &skip)
+        .into_iter()
+        .map(|a| (a, None))
+        .collect();
+    for (slot, (app, login)) in [1, 4].into_iter().zip(fresh) {
+        picks.insert(slot.min(picks.len()), (app, Some(login)));
+    }
+    picks
 }
 
 /// The next number from SplitMix64, a small seeded generator that gives
@@ -1912,23 +2821,39 @@ fn splitmix64(state: &mut u64) -> u64 {
 
 /// The store window beside the front page's search: today's picks from the
 /// most starred apps, each linking to its page.
-fn popular(index: &Index, apps: usize, day: u64) -> String {
+fn popular(index: &Index, apps: usize, added: &[(&str, &str)], day: u64) -> String {
     let mut out = format!(
         r##"<section class="window rust-5" aria-labelledby="popular-title"><div class="window-head"><h2 id="popular-title">Popular picks today</h2><a href="#apps">See all {apps}</a></div><ul class="popular">"##
     );
-    for app in popular_picks(index, day) {
-        let old = replaces(index, app);
+    for (app, added_by) in store_picks(index, added, day) {
+        let what = match (replaces(index, app).first(), &app.manifest.category) {
+            (Some(old), _) => format!("for {}", esc(old)),
+            (None, Some(c)) => esc(&category_name(c)),
+            (None, None) => String::new(),
+        };
+        let (class, crown, by) = match added_by {
+            Some(login) => (
+                r#" class="fresh""#,
+                format!(
+                    r#"<img class="crown" src="{}" width="22" height="16" alt="">"#,
+                    asset("art/crown.svg")
+                ),
+                format!(
+                    r#"<span class="by" aria-hidden="true">by {login}</span><span class="sr">, added by {login}</span>"#
+                ),
+            ),
+            None => ("", String::new(), String::new()),
+        };
         let _ = write!(
             out,
-            r#"<li><a href="/apps/{id}/">{tile}<strong>{name}</strong><span class="for">for {old}</span>{flags}</a></li>"#,
+            r#"<li{class}><a href="/apps/{id}/">{crown}{tile}<strong>{name}</strong><span class="for">{what}</span>{by}{flags}</a></li>"#,
             flags = match flags(app) {
-                f if f.is_empty() => f,
+                f if f.is_empty() || added_by.is_some() => String::new(),
                 f => format!(r#"<span class="flags">{}</span>"#, f.trim_start()),
             },
             id = esc(app.id()),
             tile = tile(app),
             name = esc(&app.manifest.name),
-            old = esc(old.first().map_or("", String::as_str)),
         );
     }
     let _ = writeln!(
@@ -1937,6 +2862,48 @@ fn popular(index: &Index, apps: usize, day: u64) -> String {
         icon("arrow")
     );
     out
+}
+
+/// The README's reasons, under the app's pitch.
+fn why_rustyard() -> String {
+    format!(
+        r#"<section id="why" class="why shelf wrap" aria-labelledby="why-title">
+<div class="shelf-head"><div><h2 id="why-title">Why Rustyard</h2><p>One app for finding, installing and updating Rust software. <a href="/why/">Why we built it →</a></p></div></div>
+{}</section>
+"#,
+        features(&[
+            (
+                "search",
+                "Search by what you use",
+                "Type <code>vscode</code>, <code>grep</code> or <code>postman</code>. Each match says whether it is a direct or partial replacement, and what it can’t do yet."
+            ),
+            (
+                "verified",
+                "Verified installs",
+                "Every download is checked against a checksum, installed into your user account and removed cleanly. Each release is test-installed on Windows, macOS and Linux."
+            ),
+            (
+                "oxidize",
+                "Oxidize your computer",
+                "Finds programs you already have that a Rust app can replace, and can make <code>ls</code> open eza."
+            ),
+            (
+                "native",
+                "One native program",
+                "No Electron, no browser engine. The GUI draws with the GPU, and the command line does everything the app does."
+            ),
+            (
+                "private",
+                "Private by default",
+                "No account, no telemetry, no background service. Works offline."
+            ),
+            (
+                "agents",
+                "Open to agents",
+                r#"Local and remote <a href="/agents/#mcp">MCP servers</a>, a <a href="/agents/#api">REST API</a> and the whole registry as JSON."#
+            ),
+        ])
+    )
 }
 
 fn see_it(index: &Index) -> String {
@@ -1953,6 +2920,7 @@ fn see_it(index: &Index) -> String {
 }
 
 fn home(index: &Index) -> String {
+    let added = own_contributed();
     // The app's order with nothing typed: all-Rust apps first, then by stars.
     let mut apps: Vec<&App> = index.apps.iter().collect();
     apps.sort_by(|a, b| {
@@ -1979,31 +2947,40 @@ fn home(index: &Index) -> String {
 {popular}</div>
 <img class="band" src="{band}" width="1596" height="252" alt="">
 </section>
-{stats}{see}{swaps}<section id="apps" class="catalog wrap" aria-labelledby="apps-title">
+{stats}{see}{why}{swaps}{ranks}<section id="apps" class="catalog wrap" aria-labelledby="apps-title">
 <h2 id="apps-title">The catalog,<br><span>filtered your way.</span></h2>
 <p class="safe">{SAFETY}</p>
 <div class="filters">
 <div class="bar">
 <form class="filter" role="search" action="/#apps" method="get"><label class="sr" for="filter">Search the catalog</label>{search}<input id="filter" name="q" type="search" placeholder="Search apps, or a program you use" autocomplete="off"></form>
-<div class="chips os" role="group" aria-label="Works on"><button type="button" data-os="" aria-pressed="true">Any system</button><button type="button" data-os="windows" aria-pressed="false">Windows</button><button type="button" data-os="macos" aria-pressed="false">Mac</button><button type="button" data-os="linux" aria-pressed="false">Linux</button></div>
-<label class="sort">Sort <select id="sort"><option value="">Best match</option><option value="stars">Most stars</option><option value="updated">Recently updated</option><option value="name">Name</option></select></label>
+<div class="chips os" role="group" aria-label="Works on"><button type="button" data-os="" aria-pressed="true" aria-label="Any system" title="Any system">{screen}</button><button type="button" data-os="windows" aria-pressed="false" aria-label="Windows" title="Windows">{windows}</button><button type="button" data-os="macos" aria-pressed="false" aria-label="Mac" title="Mac">{macos}</button><button type="button" data-os="linux" aria-pressed="false" aria-label="Linux" title="Linux">{linux}</button></div>
+<label class="sort">Sort <select id="sort"><option value="" id="sort-default">Suggested</option><option value="stars">Most stars</option><option value="updated">Recently updated</option><option value="name">Name</option></select></label>
 </div>
-<div class="chips cats" role="group" aria-label="Category"><button type="button" data-category="" aria-pressed="true">All<span class="n">{n}</span></button>"##,
+<div class="cats tiles" role="group" aria-label="Category"><button type="button" class="ink-orange" data-category="" aria-pressed="true"><strong>All apps</strong><span class="n">{all}</span></button>"##,
         rust_r = asset("art/rust-r.svg"),
         search = icon("search"),
         arrow = icon("arrow"),
-        popular = popular(index, n, today()),
+        popular = popular(index, n, &contributed(&added), today()),
         band = asset("art/band.svg"),
         stats = stats(n),
         see = see_it(index),
+        why = why_rustyard(),
         swaps = swaps(index),
+        ranks = ranks(index),
+        all = app_count(n),
+        screen = icon("screen"),
+        windows = os_icon(Os::Windows),
+        macos = os_icon(Os::Macos),
+        linux = os_icon(Os::Linux),
     );
     for (c, count) in &cats {
         let _ = write!(
             body,
-            r#"<button type="button" data-category="{0}" aria-pressed="false">{1}<span class="n">{count}</span></button>"#,
+            r#"<button type="button" class="ink-{2}" data-category="{0}" aria-pressed="false"><strong>{1}</strong><span class="n">{3}</span></button>"#,
             esc(c),
-            esc(&category_name(c))
+            esc(&category_name(c)),
+            ink(c),
+            app_count(*count)
         );
     }
     let _ = write!(
@@ -2047,17 +3024,17 @@ fn home(index: &Index) -> String {
     )
 }
 
-/// How closely an alternative matches, as in the app: a filled dot for
-/// direct, a ring for partial, the name, and what it means.
-fn relation_badge(r: Relation) -> String {
-    let (class, meaning) = match r {
-        Relation::Direct => ("direct", "same job, same way of working."),
-        Relation::Partial => ("partial", "overlaps, but works differently."),
-    };
-    format!(
-        r#"<span class="rel {class}"><span class="mark" aria-hidden="true"></span><strong>{}</strong>: {meaning}</span>"#,
-        esc(r.label())
-    )
+/// How closely an alternative matches, in the app's words: a drop-in, or
+/// something similar that works its own way.
+fn relation_badge(r: Relation) -> &'static str {
+    match r {
+        Relation::Direct => {
+            r#"<span class="rel direct"><span class="mark" aria-hidden="true"></span><strong>Drop-in</strong>: same job, same way of working.</span>"#
+        }
+        Relation::Partial => {
+            r#"<span class="rel partial"><span class="mark" aria-hidden="true"></span><strong>Similar</strong>: covers much of the same, but works its own way.</span>"#
+        }
+    }
 }
 
 /// The file to hand someone on `platform`: something that opens with a
@@ -2179,6 +3156,31 @@ fn star_rustyard(app: &App) -> String {
         esc(&app.manifest.name),
         icon("star")
     )
+}
+
+/// Where to give money to the project, from its funding file: the first
+/// link as a button, the others beside it. Empty when it lists none.
+fn donate(app: &App) -> String {
+    let mut links = app.funding();
+    let Some(first) = links.next() else {
+        return String::new();
+    };
+    let mut out = format!(
+        "<section class=\"panel donate\"><h2>Support {}</h2><p>Donations go to the project, not to Rustyard.</p>\
+         <p class=\"give\"><a class=\"button quiet\" href=\"{}\" rel=\"noopener\">{}Donate on {}</a></p>",
+        esc(&app.manifest.name),
+        esc(&first.url),
+        icon("heart"),
+        esc(&first.label)
+    );
+    let rest: Vec<String> = links
+        .map(|l| format!(r#"<a href="{}" rel="noopener">{}</a>"#, esc(&l.url), esc(&l.label)))
+        .collect();
+    if !rest.is_empty() {
+        let _ = write!(out, "<p class=\"more\">Also on {}</p>", rest.join(" · "));
+    }
+    out.push_str("</section>\n");
+    out
 }
 
 enum Route {
@@ -2411,8 +3413,9 @@ fn sources(index: &Index, app: &App) -> String {
         format!("<div><dt><span class=\"check {tone}\">{name}</span></dt><dd>{meaning}</dd></div>")
     })
     .collect();
+    let px = pixel("verified");
     format!(
-        "<section class=\"block sources\" id=\"sources\"><h2>Where the download comes from</h2>\n\
+        "<section class=\"block sources\" id=\"sources\"><h2>{px}Where the download comes from</h2>\n\
          <p class=\"lead\">What Rustyard installs on each computer{release}, and how it checks the file first. \
          A file that fails its check is deleted and nothing is installed.</p>\n\
          <ul>\n{rows}</ul>\n<dl class=\"key\">{key}</dl>\n\
@@ -2541,6 +3544,7 @@ fn app_page(index: &Index, app: &App) -> String {
         }
     }
     aside.push_str("</dl></section>\n");
+    aside.push_str(&donate(app));
     aside.push_str(&star_rustyard(app));
     aside.push_str("</aside>\n");
     if let Some(note) = app.unofficial_note() {
@@ -2550,7 +3554,11 @@ fn app_page(index: &Index, app: &App) -> String {
         body.push_str("<p class=\"callout warn\">This project is archived: its makers no longer work on it.</p>\n");
     }
     if !m.alternatives_to.is_empty() {
-        body.push_str("<section class=\"block\"><h2>Replaces</h2>\n<ul class=\"replaces\">\n");
+        let _ = writeln!(
+            body,
+            "<section class=\"block\"><h2>{}Replaces</h2>\n<ul class=\"replaces\">",
+            pixel("compare")
+        );
         for alt in &m.alternatives_to {
             let shown = esc(index.incumbent_name(alt.name()));
             let shown = match index.incumbent(alt.name()) {
@@ -2804,6 +3812,22 @@ fn alternatives_page(
     layout(&title, &intro, &path, &body)
 }
 
+/// An app under a program it replaces on /alternatives/: its small logo, if
+/// the site has it (see [`local_icons`]), and its name. They share an element
+/// with the comma before the next app, so that a line break cannot part them.
+fn replacing_app(app: &App, last: bool) -> String {
+    let logo = match app.meta.icon.as_deref().filter(|u| u.starts_with("/icons/")) {
+        Some(url) => format!(
+            r#"<img src="{}" width="16" height="16" alt="" loading="lazy">"#,
+            esc(url)
+        ),
+        None => String::new(),
+    };
+    let partly = if app.partial_rust() { " (partly Rust)" } else { "" };
+    let comma = if last { "" } else { "," };
+    format!("<span>{logo}{}{partly}{comma}</span>", esc(&app.manifest.name))
+}
+
 /// Every program with a Rust alternative, so each of those pages is one
 /// click from anywhere.
 fn alternatives_index(index: &Index) -> String {
@@ -2812,19 +3836,14 @@ fn alternatives_index(index: &Index) -> String {
         .iter()
         .map(|i| {
             let found = index.alternatives_for(i);
-            let names = found
+            let apps = found
                 .iter()
-                .map(|(a, ..)| {
-                    if a.partial_rust() {
-                        format!("{} (partly Rust)", a.manifest.name)
-                    } else {
-                        a.manifest.name.clone()
-                    }
-                })
+                .enumerate()
+                .map(|(n, (app, ..))| replacing_app(app, n + 1 == found.len()))
                 .collect();
-            (i, names)
+            (i, apps)
         })
-        .filter(|(_, names): &(_, Vec<String>)| !names.is_empty())
+        .filter(|(_, apps): &(_, Vec<String>)| !apps.is_empty())
         .collect();
     rows.sort_by_key(|(i, _)| i.name.to_lowercase());
     let letter = |name: &str| -> char {
@@ -2854,8 +3873,12 @@ fn alternatives_index(index: &Index) -> String {
         rows.len(),
         jump.join("")
     );
+    let logos = program_logos()
+        .as_ref()
+        .expect("the website build stops on a logo without its record");
+    let mut credits = String::new();
     let mut current = None;
-    for (inc, names) in &rows {
+    for (inc, apps) in &rows {
         let l = letter(&inc.name);
         if current != Some(l) {
             if current.is_some() {
@@ -2868,17 +3891,45 @@ fn alternatives_index(index: &Index) -> String {
             );
             current = Some(l);
         }
+        let tile = match logos.get(&inc.id) {
+            Some(logo) => {
+                let r = &logo.record;
+                let _ = writeln!(
+                    credits,
+                    r#"<li><strong>{}</strong>: {} · <a href="{}">{}</a> · <a href="{}">source</a></li>"#,
+                    esc(&inc.name),
+                    esc(&r.author),
+                    esc(&r.license_url),
+                    esc(&r.license),
+                    esc(&r.source)
+                );
+                format!(
+                    r#"<img class="tile" src="{}" width="36" height="36" alt="" loading="lazy">"#,
+                    esc(&versioned(&logo.file, &logo.png))
+                )
+            }
+            None => letter_tile(&inc.name),
+        };
         let _ = writeln!(
             body,
-            "<li><a href=\"/alternatives/{}/\"><strong>{}</strong><span>{}</span></a></li>",
+            "<li><a href=\"/alternatives/{}/\">{tile}<strong>{}</strong><span>{}</span></a></li>",
             esc(&inc.id),
             esc(&inc.name),
-            esc(&names.join(", "))
+            apps.join(" ")
         );
     }
     if current.is_some() {
         body.push_str("</ul></section>\n");
     }
+    body.push_str("<section class=\"credits\"><p>The names and logos of these programs belong to their owners, and Rustyard is not affiliated with them.</p>\n");
+    if !credits.is_empty() {
+        let _ = writeln!(
+            body,
+            "<details><summary>Logo credits</summary>\n<p>We only made the logos smaller. Some licenses ask for their text to go with the logo: <a href=\"{}\">read those texts</a>.</p>\n<ul>\n{credits}</ul></details>",
+            versioned(LOGO_NOTICES.0, LOGO_NOTICES.1.as_bytes())
+        );
+    }
+    body.push_str("</section>\n");
     layout(
         "Programs with an alternative written in Rust",
         "A list of well-known programs and the alternatives to them written in Rust, for Windows, Mac and Linux.",
@@ -2906,8 +3957,9 @@ fn rustyard_downloads(index: &Index) -> Vec<(Platform, String)> {
 fn get_page(index: &Index) -> String {
     let releases = format!("{REPO}/releases/latest");
     let found = rustyard_downloads(index);
+    let has_setup = found.iter().any(|(_, url)| url.ends_with("-setup.exe"));
     let assets = index.rustyard.as_ref().map(|r| r.assets.as_slice()).unwrap_or_default();
-    // The Windows button is the setup; the zip runs without installing.
+    // With a setup on the Windows button, the zip is the portable option.
     let portable: Vec<String> = Platform::TARGETS
         .into_iter()
         .filter_map(|p| {
@@ -2915,12 +3967,21 @@ fn get_page(index: &Index) -> String {
             Some(format!(r#"<a href="{}">{}</a>"#, esc(&a.url), system_name(p)))
         })
         .collect();
-    let portable = if portable.is_empty() {
+    let portable = if !has_setup || portable.is_empty() {
         String::new()
     } else {
         format!(
             "<p class=\"hint center portable\" data-os=\"windows\">Or get the portable zip, which runs without installing: {}.</p>\n",
             portable.join(", ")
+        )
+    };
+    let windows = if has_setup {
+        format!(
+            "open the downloaded Rustyard setup. It installs Rustyard for your user without administrator rights, adds it to the Start menu and to Apps in Settings, then opens it. Or open PowerShell and run <code>{INSTALL_LINE}</code>. If you took the portable zip, unpack it and run <b>rustyard</b>."
+        )
+    } else {
+        format!(
+            "open PowerShell and run <code>{INSTALL_LINE}</code>. It installs Rustyard for your user, in the Start menu, without administrator rights. Or unpack the downloaded zip and run <b>rustyard</b> to try it without installing."
         )
     };
     let body = format!(
@@ -2930,7 +3991,7 @@ fn get_page(index: &Index) -> String {
 <p class="lede">Finds, installs and updates every app on this site for you. Free and open source, for Windows, Mac and Linux.</p>
 {}{portable}</section>
 <ol class="steps">
-<li data-os="windows"><strong>Windows:</strong> open the downloaded Rustyard setup. It installs Rustyard for your user without administrator rights, adds it to the Start menu and to Apps in Settings, then opens it. Or open PowerShell and run <code>{INSTALL_LINE}</code>. If Windows warns you, that is because we haven’t paid for a certificate yet: choose More info, then Run anyway.</li>
+<li data-os="windows"><strong>Windows:</strong> {windows} If Windows warns you, that is because we haven’t paid for a certificate yet: choose More info, then Run anyway.</li>
 <li data-os="macos"><strong>Mac:</strong> open the downloaded file, then open <b>Rustyard</b>. If it is blocked, go to System Settings, Privacy &amp; Security and choose Open Anyway.</li>
 <li data-os="linux"><strong>Linux:</strong> unpack the downloaded file and open <b>rustyard</b> inside it.</li>
 </ol>
@@ -2939,7 +4000,7 @@ fn get_page(index: &Index) -> String {
 <p>Like the idea? If you have a GitHub account, <a {TO_REPO} href="{REPO}">give Rustyard a star</a>.{}</p>
 </div>
 <section class="doc get-cli">
-<h2>In a terminal</h2>
+<h2>{px_tools}In a terminal</h2>
 <p>The <code>rustyard</code> command without the window, for servers, containers and anyone who lives in a terminal. On macOS or Linux:</p>
 <pre><code>curl -fsSL {SITE}/install.sh | sh</code></pre>
 <p>It puts <code>rustyard</code> in <code>~/.local/bin</code>, checks the download against its published checksum, and adds the folder to your PATH. <a href="/install.sh">Read the script</a> before you run it, or <a {TO_REPO} href="{REPO}#install">install it with Homebrew</a>. The app above includes the same command.</p>
@@ -2952,6 +4013,7 @@ fn get_page(index: &Index) -> String {
             .map(|n| format!(" {} people have so far.", stars(n)))
             .unwrap_or_default(),
         esc(&releases),
+        px_tools = pixel("tools"),
     );
     layout(
         "Download Rustyard for Windows, Mac and Linux",
@@ -2962,13 +4024,14 @@ fn get_page(index: &Index) -> String {
 }
 
 /// Every page as (path, HTML). Paths end in `/` and are empty for the front page.
-fn pages(index: &Index) -> Vec<(String, String)> {
+fn pages(index: &Index, faces: &Faces) -> Vec<(String, String)> {
     let mut out = vec![
         (String::new(), home(index)),
         ("get/".into(), get_page(index)),
         ("alternatives/".into(), alternatives_index(index)),
         ("agents/".into(), agents_page(index)),
-        ("about/".into(), about_page(index)),
+        ("about/".into(), about_page(index, faces)),
+        ("why/".into(), why_page(index)),
     ];
     for app in &index.apps {
         out.push((format!("apps/{}/", app.id()), app_page(index, app)));
@@ -2991,6 +4054,7 @@ fn pages(index: &Index) -> Vec<(String, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rustyard_core::manifest::Alternative;
     use rustyard_core::registry::bundled;
     use rustyard_core::search;
 
@@ -3089,14 +4153,14 @@ mod tests {
     #[test]
     fn every_internal_link_has_a_page() {
         let index = Index::parse(bundled().as_bytes()).unwrap();
-        let pages = pages(&index);
+        let pages = pages(&index, &Faces::default());
         let paths: BTreeSet<&str> = pages.iter().map(|(p, _)| p.as_str()).collect();
         assert_eq!(paths.len(), pages.len(), "two pages share a path");
         for (path, html) in &pages {
             for link in html.split("href=\"/").skip(1) {
                 let link = link.split('"').next().unwrap().split(['#', '?']).next().unwrap();
                 let known = paths.contains(link)
-                    || ["style.css", "favicon.png"].contains(&link)
+                    || ["style.css", "favicon.png", LOGO_NOTICES.0].contains(&link)
                     || FILES.iter().any(|(name, _)| *name == link);
                 assert!(known, "{path} links to /{link}");
             }
@@ -3110,7 +4174,7 @@ mod tests {
         let url = app.meta.icon.clone().unwrap();
         // Not fetched: the letter, never the remote file.
         assert!(tile(app).starts_with("<span class=\"tile\""));
-        for (path, html) in pages(&index) {
+        for (path, html) in pages(&index, &Faces::default()) {
             assert!(!html.contains(&url) && !html.contains("src=\"https:"), "{path}");
             assert!(html.contains("img-src 'self';"), "{path}");
         }
@@ -3118,6 +4182,84 @@ mod tests {
         let app = index.apps.iter_mut().find(|a| a.id() == id).unwrap();
         app.meta.icon = Some("/icons/abc.png".into());
         assert!(tile(app).contains(r#"src="/icons/abc.png""#));
+    }
+
+    /// The apps on a program's second line on /alternatives/: each one's logo
+    /// tag, empty without a logo, and the text after it.
+    fn second_line(html: &str, program: &str) -> Vec<(String, String)> {
+        let start = format!("<li><a href=\"/alternatives/{program}/\">");
+        let (_, entry) = html.split_once(start.as_str()).unwrap();
+        let (entry, _) = entry.split_once("</span></span></a></li>").unwrap();
+        let (_, apps) = entry.split_once("</strong><span><span>").unwrap();
+        apps.split("</span> <span>")
+            .map(|app| app.split_at(app.find('>').map_or(0, |end| end + 1)))
+            .map(|(logo, text)| (logo.to_string(), text.to_string()))
+            .collect()
+    }
+
+    /// The logo tag directly before `name` on a program's second line.
+    fn logo_before(html: &str, program: &str, name: &str) -> String {
+        let apps = second_line(html, program);
+        let app = apps.iter().find(|(_, text)| text.trim_end_matches(',') == name);
+        app.unwrap_or_else(|| panic!("no {name} for {program}: {apps:?}"))
+            .0
+            .clone()
+    }
+
+    fn small_logo(src: &str) -> String {
+        format!(r#"<img src="{src}" width="16" height="16" alt="" loading="lazy">"#)
+    }
+
+    #[test]
+    fn a_replacing_app_shows_its_logo_only_from_the_site() {
+        let mut index = Index::parse(bundled().as_bytes()).unwrap();
+        for (icon, logo) in [
+            (Some("/icons/x.png"), small_logo("/icons/x.png")),
+            (Some("https://a.example/x.png"), String::new()),
+            (None, String::new()),
+        ] {
+            let app = index.apps.iter_mut().find(|a| a.id() == "rustdesk").unwrap();
+            app.meta.icon = icon.map(String::from);
+            let html = alternatives_index(&index);
+            assert_eq!(logo_before(&html, "teamviewer", "RustDesk"), logo, "{icon:?}");
+        }
+    }
+
+    #[test]
+    fn several_replacing_apps_keep_their_order_and_their_own_logos() {
+        let mut index = Index::parse(bundled().as_bytes()).unwrap();
+        let program = index
+            .incumbents
+            .iter()
+            .max_by_key(|i| index.alternatives_for(i).len())
+            .unwrap()
+            .clone();
+        let ids: Vec<String> = index
+            .alternatives_for(&program)
+            .iter()
+            .map(|(a, ..)| a.id().to_string())
+            .collect();
+        assert!(ids.len() > 3, "{} has few alternatives", program.id);
+        for (n, id) in ids.iter().enumerate() {
+            let app = index.apps.iter_mut().find(|a| a.id() == id).unwrap();
+            app.meta.icon = (n % 2 == 0).then(|| format!("/icons/{id}.png"));
+            app.meta.partial_rust = n == 1;
+            if n == 0 {
+                app.manifest.name.push_str(" <&>");
+            }
+        }
+        let apps = index.alternatives_for(&program);
+        let expected: Vec<(String, String)> = apps
+            .iter()
+            .enumerate()
+            .map(|(n, (app, ..))| {
+                let logo = app.meta.icon.as_deref().map(small_logo).unwrap_or_default();
+                let partly = if app.partial_rust() { " (partly Rust)" } else { "" };
+                let comma = if n + 1 < apps.len() { "," } else { "" };
+                (logo, format!("{}{partly}{comma}", esc(&app.manifest.name)))
+            })
+            .collect();
+        assert_eq!(second_line(&alternatives_index(&index), &program.id), expected);
     }
 
     fn png(w: u32, h: u32) -> Vec<u8> {
@@ -3130,13 +4272,90 @@ mod tests {
 
     #[test]
     fn logos_are_shrunk_and_capped() {
-        let small = |bytes: &[u8]| image::load_from_memory(&shrink_icon(bytes).unwrap()).unwrap();
+        let small = |bytes: &[u8]| image::load_from_memory(&shrink_icon(bytes, ICON_SIZE).unwrap()).unwrap();
         let big = small(&png(1254, 627));
         assert_eq!((big.width(), big.height()), (88, 44));
         let tiny = small(&png(32, 32));
         assert_eq!((tiny.width(), tiny.height()), (32, 32));
-        assert!(shrink_icon(&png(ICON_MAX_SIDE + 1, 1)).is_none());
-        assert!(shrink_icon(b"<svg xmlns=\"http://www.w3.org/2000/svg\"/>").is_none());
+        assert!(shrink_icon(&png(ICON_MAX_SIDE + 1, 1), ICON_SIZE).is_none());
+        assert!(shrink_icon(b"<svg xmlns=\"http://www.w3.org/2000/svg\"/>", ICON_SIZE).is_none());
+    }
+
+    fn logo_record(id: &str, license: &str) -> String {
+        format!(
+            r#"
+[[logo]]
+id = "{id}"
+author = "Ann"
+license = "{license}"
+license_url = "https://a.example/license"
+source = "https://a.example/source"
+statement = "https://a.example/statement"
+"#
+        )
+    }
+
+    #[test]
+    fn program_logos_with_complete_records_are_read() {
+        let picture = png(200, 100);
+        let records = logo_record("git", "CC BY 3.0") + &logo_record("tmux", "ISC");
+        let files: [(&str, &[u8]); 2] = [("git", &picture), ("tmux", &picture)];
+        let logos = read_logos(&records, &files, "== tmux\n\nCopyright Ann\n").unwrap();
+        assert_eq!(logos.keys().collect::<Vec<_>>(), ["git", "tmux"]);
+        let git = &logos["git"];
+        assert_eq!(git.file, "icons/programs/git.png");
+        assert_eq!(git.record.author, "Ann");
+        let shown = image::load_from_memory(&git.png).unwrap();
+        assert_eq!((shown.width(), shown.height()), (88, 44));
+    }
+
+    #[test]
+    fn a_program_logo_with_a_bad_record_is_an_error_that_names_it() {
+        let picture = png(8, 8);
+        let git: (&str, &[u8]) = ("git", &picture);
+        let good = logo_record("git", "CC BY 3.0");
+        let fails = |says: &str, records: &str, files: &[(&str, &[u8])], notices: &str| {
+            let Err(e) = read_logos(records, files, notices) else {
+                panic!("no error that says {says:?}");
+            };
+            assert!(e.0.contains("logo git: ") && e.0.contains(says), "{says:?}: {e}");
+        };
+        fails("no entry", "", &[git], "");
+        fails("no git.png", &good, &[], "");
+        fails("two entries", &(good.clone() + &good), &[git], "");
+        fails("twice", &good, &[git, git], "");
+        fails(
+            "unknown field `colour`",
+            &format!("{good}colour = \"red\"\n"),
+            &[git],
+            "",
+        );
+        fails(
+            "missing field `author`",
+            &good.replace("author = \"Ann\"\n", ""),
+            &[git],
+            "",
+        );
+        fails("author is empty", &good.replace("Ann", " "), &[git], "");
+        fails("license is empty", &logo_record("git", ""), &[git], "");
+        for (field, page) in [
+            ("license_url", "license"),
+            ("source", "source"),
+            ("statement", "statement"),
+        ] {
+            let says = format!("{field} is not an https:// address");
+            let address = format!("https://a.example/{page}");
+            for bad in ["", "https://", "http://a.example/"] {
+                fails(&says, &good.replace(&address, bad), &[git], "");
+            }
+        }
+        let drawing: (&str, &[u8]) = ("git", b"<svg/>");
+        fails("not an image", &good, &[drawing], "");
+        for license in ["MIT", "ISC"] {
+            for notices in ["", "== tmux\n\nText\n", "== git\n\n== tmux\n\nText\n"] {
+                fails("NOTICES.txt", &logo_record("git", license), &[git], notices);
+            }
+        }
     }
 
     #[test]
@@ -3146,7 +4365,7 @@ mod tests {
         for p in Platform::TARGETS {
             assert!(download(app, p).is_some(), "RustDesk for {p}");
         }
-        for (path, mut html) in pages(&index) {
+        for (path, mut html) in pages(&index, &Faces::default()) {
             if path.is_empty() {
                 for os in Os::ALL {
                     if let Some(cmd) = install_command(os) {
@@ -3309,12 +4528,13 @@ mod tests {
         let hero = html.find(r#"class="hero""#).unwrap();
         let stats = html.find(r#"class="stats shelf wrap""#).unwrap();
         let see = html.find(r#"class="see shelf wrap""#).unwrap();
+        let why = html.find(r#"id="why""#).unwrap();
         let swaps = html.find(r#"id="swaps""#).unwrap();
         let catalog = html.find(r#"id="apps""#).unwrap();
-        assert!(hero < stats && stats < see && see < swaps && swaps < catalog);
+        assert!(hero < stats && stats < see && see < why && why < swaps && swaps < catalog);
         let below_hero = &html[html.find(r#"<img class="band""#).unwrap()..html.find(r#"<section id="apps""#).unwrap()];
         let sections: Vec<&str> = below_hero.split("<section ").skip(1).collect();
-        assert_eq!(sections.len(), 3);
+        assert_eq!(sections.len(), 5);
         for section in sections {
             let class = section.split("class=\"").nth(1).unwrap().split('"').next().unwrap();
             assert!(
@@ -3335,7 +4555,7 @@ mod tests {
     fn the_store_window_picks_popular_apps_that_change_by_day() {
         let index = Index::parse(bundled().as_bytes()).unwrap();
         let ids = |day| {
-            popular_picks(&index, day)
+            popular_picks(&index, day, POPULAR_SHOWN, &[])
                 .iter()
                 .map(|a| a.id().to_string())
                 .collect::<Vec<_>>()
@@ -3363,6 +4583,73 @@ mod tests {
         );
     }
 
+    /// A card for an app with `percent` Rust that replaces one program.
+    fn card_with(percent: u8, relation: Relation) -> String {
+        let mut index = Index::parse(bundled().as_bytes()).unwrap();
+        let mut app = index.apps.remove(0);
+        app.meta.rust_percent = percent;
+        app.manifest.alternatives_to = vec![Alternative::Detailed {
+            name: "Some Program".into(),
+            relation,
+            notes: None,
+            compared_on: None,
+            checked: None,
+        }];
+        card(&index, &app)
+    }
+
+    #[test]
+    fn a_cards_art_follows_its_rust_and_its_label_what_it_replaces() {
+        const DIRECT: &str = "</span><s>Some Program</s>.";
+        const PARTIAL: &str = r#"</span><s class="partial">Some Program</s>."#;
+        for (percent, relation, art, label) in [
+            (94, Relation::Direct, "rust-4", DIRECT),
+            (99, Relation::Partial, "rust-5", PARTIAL),
+            (99, Relation::Direct, "rust-5", DIRECT),
+            (94, Relation::Partial, "rust-4", PARTIAL),
+        ] {
+            let html = card_with(percent, relation);
+            let case = format!("{percent}% {relation:?}: {html}");
+            assert!(html.starts_with(&format!(r#"<a class="card {art}""#)), "{case}");
+            assert!(html.contains(&format!("<span>{percent}% Rust</span>")), "{case}");
+            assert!(html.contains(label), "{case}");
+        }
+    }
+
+    #[test]
+    fn a_card_says_drop_in_or_like_before_the_program_it_is_about() {
+        let html = card_with(99, Relation::Partial);
+        let part = |from: &str, to: &str| {
+            let rest = html.split(from).nth(1).unwrap_or_else(|| panic!("{from}: {html}"));
+            rest.split(to).next().unwrap().to_string()
+        };
+        let top = part(r#"<span class="card-top">"#, r#"<span class="what">"#);
+        let line = part(r#"<span class="for">"#, r#"<span class="about">"#);
+        let meta = part(r#"<span class="meta">"#, "</a>");
+        assert!(line.starts_with(SIMILAR_LEAD), "{line}");
+        assert!(card_with(99, Relation::Direct).contains(&format!("{DROP_IN_LEAD}<s>")));
+        assert!(!top.contains("lead "), "{top}");
+        assert!(!meta.contains("lead "), "{meta}");
+        assert!(!html.contains("Direct<") && !html.contains("Partial<"), "{html}");
+    }
+
+    #[test]
+    fn an_alternatives_page_labels_a_card_for_its_own_program() {
+        let index = Index::parse(bundled().as_bytes()).unwrap();
+        let pages = pages(&index, &Faces::default());
+        let card_on = |path: &str| {
+            let (_, html) = pages.iter().find(|(p, _)| p == path).unwrap();
+            let end = html.split(r#"data-id="wezterm""#).nth(1).expect("WezTerm is listed");
+            end.split("</a>").next().unwrap().to_string()
+        };
+        assert!(card_on("alternatives/terminal/").contains("</span><s>"));
+        assert!(card_on("alternatives/tmux/").contains(r#"</span><s class="partial">"#));
+        assert!(
+            card(&index, index.app("wezterm").unwrap()).contains(r#"</span><s class="partial">"#),
+            "partial overall, because it is for one of them"
+        );
+    }
+
     #[test]
     fn a_card_shows_a_tag_with_a_prefix_as_published() {
         assert_eq!(card_version("v1.2.3"), "v1.2.3");
@@ -3375,7 +4662,7 @@ mod tests {
     #[test]
     fn every_page_says_what_it_keeps_and_downloads_say_what_is_checked() {
         let index = Index::parse(bundled().as_bytes()).unwrap();
-        for (path, html) in pages(&index) {
+        for (path, html) in pages(&index, &Faces::default()) {
             assert!(html.contains(&format!(r#"<p class="quiet">{PRIVACY}</p>"#)), "{path}");
             assert!(html.contains(SCRIPT_SLOT), "{path} has a place for its script");
             assert!(html.contains(r#"<button class="theme-toggle" type="button""#), "{path}");
@@ -3402,7 +4689,7 @@ mod tests {
                 .unwrap_or_else(|| panic!("{url}"));
             assert_eq!(url, versioned(name, bytes), "{name}");
         }
-        for (path, html) in pages(&index) {
+        for (path, html) in pages(&index, &Faces::default()) {
             assert!(html.contains("font-src 'self';"), "{path}");
             for font in ["fonts/Geist-Regular.woff2", "fonts/Geist-SemiBold.woff2"] {
                 assert!(
@@ -3418,7 +4705,8 @@ mod tests {
                 let name = src.split(['"', '?']).next().unwrap();
                 let served = FILES.iter().any(|(n, _)| *n == name)
                     || ["favicon.png", "logo.png"].contains(&name)
-                    || name.starts_with("icons/");
+                    || name.starts_with("icons/")
+                    || name.starts_with("avatars/");
                 assert!(served, "{path} shows /{name}");
             }
         }
@@ -3426,15 +4714,150 @@ mod tests {
 
     #[test]
     fn contributors_leave_out_the_team_and_bots() {
-        let list = "byggmesterPRO\nMSKRE\nsemantic-release-bot\ndependabot[bot]\nDamienDrash\n\nerkamyaman\n<script>\n";
+        let list = "byggmesterPRO\nMSKRE\nsemantic-release-bot\ndependabot[bot]\nDamienDrash\n\nerkamyaman\n<script>\ndamiendrash\n";
         assert_eq!(contributors(list), ["DamienDrash", "erkamyaman"]);
+    }
+
+    fn thanks() -> Vec<Contributor> {
+        vec![
+            Contributor {
+                login: "Squirreljetpack".into(),
+                avatar: Some(Picture {
+                    path: "/avatars/0a1b2c3d4e5f6071.png".into(),
+                    png: vec![1, 2, 3],
+                }),
+            },
+            Contributor {
+                login: "erkamyaman".into(),
+                avatar: None,
+            },
+        ]
+    }
+
+    #[test]
+    fn the_about_page_thanks_each_contributor_with_their_picture() {
+        let index = Index::parse(bundled().as_bytes()).unwrap();
+        assert!(!about_page(&index, &Faces::default()).contains("Contributors</h2>"));
+        let faces = Faces {
+            team: Vec::new(),
+            thanks: thanks(),
+        };
+        let about = about_page(&index, &faces);
+        assert!(about.contains(
+            r#"<li><a referrerpolicy="origin" href="https://github.com/Squirreljetpack" title="Squirreljetpack" aria-label="Squirreljetpack"><img class="avatar" src="/avatars/0a1b2c3d4e5f6071.png" width="40" height="40" alt="" loading="lazy"></a></li>"#
+        ));
+        assert!(about.contains(
+            r#"<li><a referrerpolicy="origin" href="https://github.com/erkamyaman" title="erkamyaman" aria-label="erkamyaman"><span class="avatar" aria-hidden="true">E</span></a></li>"#
+        ));
+    }
+
+    #[test]
+    fn contributor_files_carry_their_pictures_in_both_themes() {
+        assert!(contributor_files(&[]).is_empty());
+        let files = contributor_files(&thanks());
+        let names: Vec<_> = files.iter().map(|(n, _)| *n).collect();
+        assert_eq!(names, ["contributors-light.svg", "contributors-dark.svg"]);
+        for (_, svg) in &files {
+            assert!(svg.starts_with(
+                r#"<svg xmlns="http://www.w3.org/2000/svg" width="720" height="96" viewBox="0 0 720 96" role="img" aria-label="Rustyard's contributors: Squirreljetpack, erkamyaman">"#
+            ));
+            assert!(svg.contains(r#"href="data:image/png;base64,AQID""#));
+            assert!(svg.contains(">Squirreljetp…</text>"));
+            assert!(svg.contains(r#"text-anchor="middle">E</text>"#));
+            assert!(!svg.replace("http://www.w3.org/2000/svg", "").contains("http"));
+        }
+        let nine = vec![thanks()[1].clone(); 9];
+        assert!(contributor_files(&nine)[0].1.contains(r#"height="192""#));
+    }
+
+    #[test]
+    fn contributed_apps_leave_out_the_team_and_bots() {
+        let list = "cyst Squirreljetpack\nzed mskre\nfoo dependabot[bot]\nbar renovate-bot\n\nraddle ppmpreetham\n";
+        assert_eq!(
+            contributed(list),
+            [("cyst", "Squirreljetpack"), ("raddle", "ppmpreetham")]
+        );
+    }
+
+    #[test]
+    fn the_store_window_crowns_a_contributors_app_in_each_row() {
+        let index = Index::parse(bundled().as_bytes()).unwrap();
+        let added: Vec<(&str, &str)> = index
+            .apps
+            .iter()
+            .filter(|a| !a.partial_rust() && !a.meta.archived)
+            .rev()
+            .take(3)
+            .map(|a| (a.id(), "someone"))
+            .collect();
+        let picks = store_picks(&index, &added, 20_440);
+        assert_eq!(picks.len(), POPULAR_SHOWN);
+        let crowned: Vec<usize> = picks
+            .iter()
+            .enumerate()
+            .filter(|(_, (_, by))| by.is_some())
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(crowned, [1, 4], "the middle of each row of three");
+        let ids: BTreeSet<&str> = picks.iter().map(|(a, _)| a.id()).collect();
+        assert_eq!(ids.len(), POPULAR_SHOWN, "no app twice");
+        assert_eq!(
+            store_picks(&index, &added, 20_440),
+            picks,
+            "the same day gives the same picks"
+        );
+        assert!(store_picks(&index, &[], 20_440).iter().all(|(_, by)| by.is_none()));
+        let html = popular(&index, 1, &added, 20_440);
+        assert_eq!(html.matches(r#"<img class="crown""#).count(), 2);
+        assert_eq!(html.matches(r#"<span class="sr">, added by someone</span>"#).count(), 2);
+    }
+
+    #[test]
+    fn readme_icons_sit_in_their_headings_and_cards() {
+        let index = Index::parse(bundled().as_bytes()).unwrap();
+        let get = get_page(&index);
+        assert!(get.contains(&format!("<h2>{}In a terminal</h2>", pixel("tools"))));
+        assert_eq!(get.matches(r#"class="px""#).count(), 1);
+        let home = home(&index);
+        assert_eq!(home.matches(&format!("<li>{}<h3>", pixel("search"))).count(), 1);
+        assert!(about_page(&index, &Faces::default()).contains(r#"<h3>Add an app</h3>"#));
+    }
+
+    #[test]
+    fn team_cards_show_each_persons_picture_or_first_letter() {
+        let index = Index::parse(bundled().as_bytes()).unwrap();
+        let mut faces = Faces::default();
+        faces.team.push(Contributor {
+            login: PEOPLE[0].login.to_string(),
+            avatar: thanks()[0].avatar.clone(),
+        });
+        let about = about_page(&index, &faces);
+        let card = |p: &Person| {
+            let id = format!(r#"<li id="{}">"#, p.login.to_lowercase());
+            about
+                .split(&id)
+                .nth(1)
+                .unwrap()
+                .split("</li>")
+                .next()
+                .unwrap()
+                .to_string()
+        };
+        assert!(card(&PEOPLE[0]).starts_with(r#"<img class="avatar" src="/avatars/0a1b2c3d4e5f6071.png""#));
+        for p in &PEOPLE[1..] {
+            assert!(
+                card(p).starts_with(r#"<span class="avatar" aria-hidden="true">"#),
+                "{}",
+                p.login
+            );
+        }
     }
 
     #[test]
     fn every_page_credits_the_people_who_make_rustyard() {
         let index = Index::parse(bundled().as_bytes()).unwrap();
         let names = credits::names();
-        for (path, html) in pages(&index) {
+        for (path, html) in pages(&index, &Faces::default()) {
             assert!(
                 html.contains(&format!(r#"<meta name="author" content="{names}">"#)),
                 "{path}"
@@ -3446,7 +4869,7 @@ mod tests {
                 "{path}"
             );
         }
-        let about = about_page(&index);
+        let about = about_page(&index, &Faces::default());
         for p in &PEOPLE {
             assert!(about.contains(&format!("<h2>{}</h2>", p.name)), "{}", p.name);
             assert!(about.contains(&format!(r#"href="{}""#, p.github)), "{}", p.name);
@@ -3473,7 +4896,7 @@ mod tests {
         let script = std::str::from_utf8(script).unwrap();
         assert!(INSTALL_LINE.contains(&format!("{SITE}/{name}")));
         // Run through `irm | iex`: `exit` would close the user's window.
-        assert!(script.contains(INSTALL_LINE) && script.contains("self install"));
+        assert!(script.contains(INSTALL_LINE) && script.contains("--silent"));
         assert!(!script.lines().any(|l| l.trim_start().starts_with("exit")));
         let get = get_page(&index);
         assert!(get.contains(&format!("<code>{}</code>", esc(INSTALL_LINE))), "{get}");
@@ -3482,19 +4905,42 @@ mod tests {
     }
 
     #[test]
-    fn the_get_page_downloads_the_windows_setup_and_offers_the_zip() {
+    fn the_install_script_checks_the_setup_and_leaves_the_installing_to_it() {
+        let (_, script) = FILES.iter().find(|(n, _)| *n == "install.ps1").unwrap();
+        let script = std::str::from_utf8(script).unwrap().to_lowercase();
+        let code: Vec<&str> = script.lines().filter(|l| !l.trim_start().starts_with('#')).collect();
+        let code = code.join("\n");
+        for gone in ["invoke-restmethod", "expand-archive", "api.github.com"] {
+            assert!(!code.contains(gone), "{gone} in {code}");
+        }
+        for part in [
+            "releases/latest/download/rustyard-",
+            "-pc-windows-msvc-setup.exe",
+            ".sha256",
+            "get-filehash",
+            "--silent",
+        ] {
+            assert!(code.contains(part), "no {part} in {code}");
+        }
+        assert!(
+            code.find("get-filehash") < code.find("--silent"),
+            "the check comes first: {code}"
+        );
+    }
+
+    const RELEASE: &str = "https://github.com/rustyardorg/rustyard/releases/download/v9.0.0/";
+    const ZIP: &str = "rustyard-v9.0.0-x86_64-pc-windows-msvc.zip";
+    const SETUP: &str = "rustyard-v9.0.0-x86_64-pc-windows-msvc-setup.exe";
+    const SETUP_SHA256: &str = "rustyard-v9.0.0-x86_64-pc-windows-msvc-setup.exe.sha256";
+
+    /// The Get page when Rustyard's newest release has these files.
+    fn get_page_with(names: &[&str]) -> String {
         let mut index = Index::parse(bundled().as_bytes()).unwrap();
-        let base = "https://github.com/rustyardorg/rustyard/releases/download/v9.0.0/";
-        let names = [
-            "rustyard-v9.0.0-x86_64-pc-windows-msvc.zip",
-            "rustyard-v9.0.0-x86_64-pc-windows-msvc-setup.exe",
-            "rustyard-v9.0.0-x86_64-pc-windows-msvc-setup.exe.sha256",
-        ];
         let assets = names
             .iter()
             .map(|n| assets::Asset {
                 name: n.to_string(),
-                url: format!("{base}{n}"),
+                url: format!("{RELEASE}{n}"),
                 size: 1,
                 digest: None,
             })
@@ -3503,10 +4949,40 @@ mod tests {
             version: "v9.0.0".into(),
             assets,
         });
-        let get = get_page(&index);
-        let button = format!(r#"data-os="windows" data-arch="x86" href="{base}{}">"#, names[1]);
+        get_page(&index)
+    }
+
+    fn windows_step(get: &str) -> &str {
+        get.lines()
+            .find(|l| l.starts_with(r#"<li data-os="windows">"#))
+            .expect("a Windows step")
+    }
+
+    #[test]
+    fn without_a_setup_the_get_page_describes_the_zip() {
+        let get = get_page_with(&[ZIP]);
+        let button = format!(r#"data-os="windows" data-arch="x86" href="{RELEASE}{ZIP}">"#);
         assert!(get.contains(&button), "{get}");
-        let zip = format!(r#"<a href="{base}{}">Windows</a>"#, names[0]);
+        // The button is the zip already.
+        assert!(!get.contains(r#"class="hint center portable""#), "{get}");
+        assert!(!get.contains("Rustyard setup"), "{get}");
+        let step = windows_step(&get);
+        let command = format!("<code>{}</code>", esc(INSTALL_LINE));
+        for part in ["unpack", command.as_str(), "More info", "Run anyway"] {
+            assert!(step.contains(part), "no {part} in {step}");
+        }
+    }
+
+    #[test]
+    fn the_get_page_downloads_the_windows_setup_and_offers_the_zip() {
+        let get = get_page_with(&[ZIP, SETUP, SETUP_SHA256]);
+        let button = format!(r#"data-os="windows" data-arch="x86" href="{RELEASE}{SETUP}">"#);
+        assert!(get.contains(&button), "{get}");
+        let step = windows_step(&get);
+        for part in ["Rustyard setup", "portable zip", "unpack"] {
+            assert!(step.contains(part), "no {part} in {step}");
+        }
+        let zip = format!(r#"<a href="{RELEASE}{ZIP}">Windows</a>"#);
         let portable = get
             .lines()
             .find(|l| l.contains("portable zip"))
@@ -3529,7 +5005,7 @@ mod tests {
     #[test]
     fn app_pages_link_to_starring_their_own_repository() {
         let index = Index::parse(bundled().as_bytes()).unwrap();
-        let pages = pages(&index);
+        let pages = pages(&index, &Faces::default());
         for app in &index.apps {
             let path = format!("apps/{}/", app.id());
             let (_, html) = pages.iter().find(|(p, _)| *p == path).expect(&path);
@@ -3618,15 +5094,16 @@ mod tests {
         let index = Index::parse(bundled().as_bytes()).unwrap();
         let html = agents_page(&index);
         assert!(html.contains(r#"<h2 id="build">Build on Rustyard</h2>"#));
-        assert!(html.contains(r#"<h2 id="badge">For app makers</h2>"#));
+        assert!(html.contains(r#"<h2 id="badge"><img class="px""#));
         assert!(llms(&index).contains("## For app makers"));
+        assert!(html.contains(&format!(r#"<a href="{GLAMA_CONNECTOR}">"#)));
     }
 
     #[test]
     fn link_previews_show_the_wide_picture_the_site_serves() {
         let index = Index::parse(bundled().as_bytes()).unwrap();
         assert!(FILES.iter().any(|(n, _)| *n == "art/hero.png"));
-        for (path, html) in pages(&index) {
+        for (path, html) in pages(&index, &Faces::default()) {
             assert!(
                 html.contains(r#"<meta property="og:image" content="https://rustyard.store/art/hero.png">"#),
                 "{path}"
@@ -3641,7 +5118,7 @@ mod tests {
     #[test]
     fn links_to_the_repository_tell_github_only_the_site() {
         let index = Index::parse(bundled().as_bytes()).unwrap();
-        for (path, html) in pages(&index) {
+        for (path, html) in pages(&index, &Faces::default()) {
             assert!(
                 html.contains(r#"<meta name="referrer" content="no-referrer">"#),
                 "{path}"
@@ -3671,7 +5148,7 @@ mod tests {
         let mut index = Index::parse(bundled().as_bytes()).unwrap();
         let app = index.apps.iter_mut().find(|a| a.id() == "rustdesk").unwrap();
         app.manifest.description = Some("🖥 Remote </script> desktop".into());
-        let pages = pages(&index);
+        let pages = pages(&index, &Faces::default());
         let page = |p: &str| &pages.iter().find(|(path, _)| path == p).unwrap().1;
         let rustdesk = page("apps/rustdesk/");
         assert!(rustdesk.contains("alternative written in Rust</title>"));
@@ -3696,7 +5173,7 @@ mod tests {
         app.meta.new_project = true;
         app.meta.stars = 12;
         app.meta.created_at = Some("2026-11-02T10:00:00Z".into());
-        let pages = pages(&index);
+        let pages = pages(&index, &Faces::default());
         let rustdesk = &pages.iter().find(|(path, _)| path == "apps/rustdesk/").unwrap().1;
         assert!(rustdesk.contains("<span class=\"flag new\""), "{rustdesk}");
         let note = rustdesk
@@ -3711,7 +5188,7 @@ mod tests {
         let app = index.apps.iter_mut().find(|a| a.id() == "rustdesk").unwrap();
         app.meta.partial_rust = true;
         app.meta.rust_percent = 44;
-        let pages = pages(&index);
+        let pages = pages(&index, &Faces::default());
         let page = |p: &str| &pages.iter().find(|(path, _)| path == p).unwrap().1;
         let rustdesk = page("apps/rustdesk/");
         assert!(
@@ -3731,7 +5208,12 @@ mod tests {
         let teamviewer = page("alternatives/teamviewer/");
         let (main, apart) = teamviewer.split_once("<h2>Partly written in Rust</h2>").unwrap();
         assert!(!main.contains("href=\"/apps/rustdesk/\""));
-        assert!(apart.contains("href=\"/apps/rustdesk/\"") && apart.contains("Partly Rust · 44%</span>"));
+        assert!(
+            apart.contains("href=\"/apps/rustdesk/\"")
+                && apart.contains(r#"<span title="Partly written in Rust: Rust is 44% of the code"#)
+                && apart.contains(">44% Rust</span>"),
+            "{apart}"
+        );
         assert!(page("alternatives/").contains("RustDesk (partly Rust)"));
     }
 
@@ -3767,7 +5249,7 @@ mod tests {
         let app = index.app("rustdesk").unwrap();
         let html = app_page(&index, app);
         let sources = section(&html);
-        assert!(sources.contains("<h2>Where the download comes from</h2>"));
+        assert!(sources.contains("Where the download comes from</h2>"));
         let direct = Config {
             use_package_managers: false,
             ..Config::default()
@@ -3879,11 +5361,49 @@ mod tests {
     }
 
     #[test]
+    fn app_pages_link_to_the_project_s_own_donation_pages() {
+        let mut index = Index::parse(bundled().as_bytes()).unwrap();
+        let id = index.apps[0].id().to_string();
+        let page = |index: &Index| {
+            pages(index, &Faces::default())
+                .into_iter()
+                .find(|(p, _)| *p == format!("apps/{id}/"))
+                .unwrap()
+                .1
+        };
+        index.apps[0].meta.funding.clear();
+        assert!(!page(&index).contains("class=\"panel donate\""));
+
+        index.apps[0].meta.funding =
+            rustyard_core::funding::parse("github: maker\nliberapay: maker\ncustom: [\"https://paypal.me/maker\"]\n");
+        index.apps[0].meta.funding.push(rustyard_core::funding::Link {
+            label: "Sneaky".into(),
+            url: "javascript:alert(1)".into(),
+        });
+        let html = page(&index);
+        let name = esc(&index.apps[0].manifest.name);
+        assert!(html.contains(&format!("<h2>Support {name}</h2>")), "{html}");
+        assert!(html.contains("Donations go to the project, not to Rustyard."));
+        assert!(html.contains(r#"<a class="button quiet" href="https://github.com/sponsors/maker" rel="noopener">"#));
+        assert!(html.contains("</svg>Donate on GitHub Sponsors</a>"));
+        assert!(html.contains(
+            r#"Also on <a href="https://liberapay.com/maker" rel="noopener">Liberapay</a> · <a href="https://paypal.me/maker" rel="noopener">PayPal</a>"#
+        ));
+        assert!(!html.contains("Sneaky") && !html.contains("javascript:"));
+        // Not on the catalogue cards.
+        let (_, home) = pages(&index, &Faces::default())
+            .into_iter()
+            .find(|(p, _)| p.is_empty())
+            .unwrap();
+        assert!(!home.contains("sponsors/maker"));
+    }
+
+    #[test]
     fn text_from_repositories_cannot_become_markup() {
         let mut index = Index::parse(bundled().as_bytes()).unwrap();
         index.apps[0].manifest.description = Some("<script>alert(1)</script> \"x' & y".into());
         index.apps[0].meta.homepage = Some("javascript:alert(1)".into());
-        for (path, html) in pages(&index) {
+        for (path, html) in pages(&index, &Faces::default()) {
             assert!(
                 !html.contains("<script>alert") && !html.contains("javascript:"),
                 "{path}"
@@ -3898,6 +5418,9 @@ mod tests {
         let text = llms(&index);
         assert!(text.contains(&format!("Latest version: {}", rustyard_version(&index))));
         assert!(text.contains(REPLACES));
+        assert!(text.contains("the setup from https://rustyard.store/get/"), "{text}");
+        assert!(text.contains(INSTALL_LINE), "{text}");
+        assert!(!text.contains("the zip from"), "{text}");
         for m in INSTALL {
             let line = text
                 .lines()
@@ -3947,12 +5470,14 @@ mod tests {
         assert_eq!(star_chart(&[], 0), "");
         let first = unix_time("2026-12-17T09:00:00Z").unwrap();
         let times: Vec<i64> = (0..329).map(|i| first + i * 300).collect();
-        let svg = star_chart(&times, first + 30 * 3600);
-        assert!(svg.contains(">329</text>"));
-        assert!(svg.contains("Dec 17, 09:00"));
-        assert!(svg.contains("<title>329 stars by Dec 18, 15:00 UTC</title>"));
-        assert_eq!(round_step(83), 100);
-        assert_eq!(round_step(3), 5);
+        let html = star_chart(&times, first + 30 * 3600);
+        assert!(html.contains(r#"src="/stars-light.svg?v="#) && html.contains(r#"src="/stars-dark.svg?v="#));
+        assert!(html.contains("GitHub stars for Rustyard: 329 by Dec 18, 15:00"));
+        assert!(html.contains("<title>329 stars by Dec 18, 15:00 UTC</title>"));
+        assert_eq!(chart_scale(405), (150, 3));
+        assert_eq!(chart_scale(329), (100, 4));
+        assert_eq!(chart_scale(2), (1, 3));
+        assert_eq!(chart_scale(12_000), (2500, 5));
     }
 
     #[test]
@@ -3961,15 +5486,19 @@ mod tests {
         let first = unix_time("2026-12-17T09:00:00Z").unwrap();
         let files = star_chart_files(&[first, first + 60], first + 3600);
         let names: Vec<_> = files.iter().map(|(n, _)| *n).collect();
-        assert_eq!(names, ["stars-dark.svg", "stars-light.svg"]);
+        assert_eq!(names, ["stars-light.svg", "stars-dark.svg"]);
         for (_, svg) in &files {
             assert!(svg.starts_with(
-                r#"<svg xmlns="http://www.w3.org/2000/svg" width="640" height="222" viewBox="0 0 640 222""#
+                r#"<svg xmlns="http://www.w3.org/2000/svg" width="720" height="300" viewBox="0 0 720 300""#
             ));
-            assert!(svg.contains(".sh-hit{fill:transparent}"));
-            assert!(svg.contains(">2</text>"));
+            assert!(svg.contains(r#"<svg y="48" width="720" height="252" viewBox="0 0 1600 560">"#));
+            assert!(svg.contains(">+2 in the last day</text>"));
+            assert!(!svg.replace("http://www.w3.org/2000/svg", "").contains("http"));
             assert!(svg.trim_end().ends_with("</svg>"));
         }
-        assert!(files[0].1.contains("#f2efe8") && files[1].1.contains("#2b2a27"));
+        assert!(files[0].1.contains("#fffaf3") && files[1].1.contains("#1d191c"));
+        assert_eq!(grouped(12_345), "12,345");
+        assert_eq!(stencil_path("1,0", 0, 0, 2).1, 2 * (5 + 1 + 2 + 1 + 5));
+        assert_eq!(files[0].1, star_chart_files(&[first, first + 60], first + 3600)[0].1);
     }
 }

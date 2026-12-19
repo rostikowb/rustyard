@@ -12,10 +12,19 @@
 # reason = "v1.4.0 was uploaded from a compromised account."
 # date = "2026-12-17"
 #
-# Follow a checked change of repository or owner instead of holding the
-# application at its previous release.
+# Follow a checked change of repository or owner, a release whose files
+# were made less verifiably than the one before, or a release file replaced
+# after it was released, instead of holding the application at its previous
+# release.
 #
 # [[accept]]
 # app = "example"
 # repo_id = 123456789
 # owner_id = 987654
+# version = "v1.5.0"
+# sha256 = ["<64 hex digits of the new file>"]
+
+# Anora v1.7.1: AppImage rebuilt with linuxdeploy by its publisher (#243).
+[[accept]]
+app = "anora"
+sha256 = ["e034f8994eccca1069d13658ee51d899a9280ad0b2c4db1416a69bb025390be1"]

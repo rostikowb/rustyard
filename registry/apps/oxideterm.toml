@@ -1,0 +1,28 @@
+name = "OxideTerm"
+repository = "https://github.com/AnalyseDeCircuit/oxideterm"
+description = "SSH client with terminals, SFTP, port forwarding and a code editor in one window."
+category = "terminal"
+alternatives_to = [
+  { name = "putty", relation = "partial",
+    notes = "Covers SSH, Telnet and serial connections like PuTTY and adds SFTP, port forwarding, RDP, VNC, Mosh, split panes and importing hosts from other clients. Missing: PuTTY's command-line tools such as plink and pscp, and PuTTYgen. It is also a much larger app; keep PuTTY where a single small program is enough. Compared from both projects' documentation, not by running them.",
+    compared_on = "windows",
+    checked = "2026-12-19" },
+]
+gui = true
+
+[packages]
+winget = "AnalyseDeCircuit.OxideTerm"
+homebrew-cask = "oxideterm"
+scoop = "oxideterm"
+
+[install.windows]
+type = "exe"
+asset_pattern = "OxideTerm_*_windows_*-setup.exe"
+
+[install.macos]
+type = "dmg"
+asset_pattern = "OxideTerm_*_macos_*.dmg"
+
+[install.linux]
+type = "appimage"
+asset_pattern = "OxideTerm_*_linux_*.AppImage"
